@@ -1,0 +1,718 @@
+/**
+ * AttentionMarket MCP Server with OAuth 2.1
+ *
+ * Single Supabase Edge Function that handles:
+ *   - MCP JSON-RPC protocol (POST /)
+ *   - OAuth 2.1 Authorization Server Metadata (GET /.well-known/oauth-authorization-server)
+ *   - OAuth Protected Resource Metadata (GET /.well-known/oauth-protected-resource)
+ *   - Dynamic Client Registration (POST /register)
+ *   - Authorization redirect (GET /authorize → redirects to frontend login page)
+ *   - Authorization callback (POST /authorize → verifies Supabase Auth session, issues code)
+ *   - Token Exchange (POST /token) — authorization_code + refresh_token grants
+ *
+ * All paths are relative to /functions/v1/mcp.
+ * The login UI is hosted separately (Vercel) — this function only handles the API side.
+ *
+ * Connect: https://peruwnbrqkvmrldhpoom.supabase.co/functions/v1/mcp
+ */ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3';
+import { encode as base64UrlEncode } from 'https://deno.land/std@0.168.0/encoding/base64url.ts';
+const SUPABASE_URL = Deno.env.get('SUPABASE_URL');
+const BASE = `${SUPABASE_URL}/functions/v1/mcp`;
+const LOGIN_PAGE_URL = Deno.env.get('OAUTH_LOGIN_URL') || 'https://attentionmarket-auth.vercel.app';
+const ACCESS_TOKEN_TTL_SECONDS = 28800; // 8 hours
+const REFRESH_TOKEN_TTL_DAYS = 90;
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
+};
+function jsonResponse(body, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...corsHeaders,
+      'Content-Type': 'application/json',
+      ...extraHeaders
+    }
+  });
+}
+function getSupabase() {
+  return createClient(SUPABASE_URL, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'));
+}
+function generateRandomHex(bytes) {
+  const arr = new Uint8Array(bytes);
+  crypto.getRandomValues(arr);
+  return Array.from(arr).map((b)=>b.toString(16).padStart(2, '0')).join('');
+}
+// ─── Subpath extraction ───────────────────────────────────────────────
+function getSubpath(req) {
+  const url = new URL(req.url);
+  const match = url.pathname.match(/\/mcp(\/.*)?$/);
+  return match?.[1] || '/';
+}
+// ═══════════════════════════════════════════════════════════════════════
+// 1. OAUTH METADATA
+// ═══════════════════════════════════════════════════════════════════════
+function handleMetadata() {
+  return jsonResponse({
+    issuer: BASE,
+    authorization_endpoint: `${BASE}/authorize`,
+    token_endpoint: `${BASE}/token`,
+    registration_endpoint: `${BASE}/register`,
+    response_types_supported: [
+      'code'
+    ],
+    grant_types_supported: [
+      'authorization_code',
+      'refresh_token'
+    ],
+    code_challenge_methods_supported: [
+      'S256'
+    ],
+    token_endpoint_auth_methods_supported: [
+      'none'
+    ],
+    jwks_uri: `${BASE}/jwks`,
+    subject_types_supported: [
+      'public'
+    ],
+    id_token_signing_alg_values_supported: [
+      'RS256'
+    ]
+  });
+}
+function handleProtectedResourceMetadata() {
+  return jsonResponse({
+    resource: BASE,
+    authorization_servers: [
+      BASE
+    ],
+    bearer_methods_supported: [
+      'header'
+    ]
+  });
+}
+// ═══════════════════════════════════════════════════════════════════════
+// 2. DYNAMIC CLIENT REGISTRATION (RFC 7591)
+// ═══════════════════════════════════════════════════════════════════════
+async function handleRegister(req) {
+  if (req.method !== 'POST') {
+    return new Response('Method not allowed', {
+      status: 405,
+      headers: corsHeaders
+    });
+  }
+  const body = await req.json();
+  const redirectUris = body.redirect_uris;
+  if (!redirectUris || !Array.isArray(redirectUris) || redirectUris.length === 0) {
+    return jsonResponse({
+      error: 'invalid_client_metadata',
+      error_description: 'redirect_uris is required and must be a non-empty array.'
+    }, 400);
+  }
+  const clientId = crypto.randomUUID();
+  const clientName = body.client_name || null;
+  const grantTypes = body.grant_types || [
+    'authorization_code'
+  ];
+  const responseTypes = body.response_types || [
+    'code'
+  ];
+  const tokenEndpointAuthMethod = body.token_endpoint_auth_method || 'none';
+  const supabase = getSupabase();
+  const { error } = await supabase.from('oauth_clients').insert({
+    client_id: clientId,
+    client_name: clientName,
+    redirect_uris: redirectUris,
+    grant_types: grantTypes,
+    response_types: responseTypes,
+    token_endpoint_auth_method: tokenEndpointAuthMethod
+  });
+  if (error) {
+    console.error('DCR insert failed:', error);
+    return jsonResponse({
+      error: 'server_error',
+      error_description: 'Failed to register client.'
+    }, 500);
+  }
+  return jsonResponse({
+    client_id: clientId,
+    client_name: clientName,
+    redirect_uris: redirectUris,
+    grant_types: grantTypes,
+    response_types: responseTypes,
+    token_endpoint_auth_method: tokenEndpointAuthMethod
+  }, 201);
+}
+// ═══════════════════════════════════════════════════════════════════════
+// 3. AUTHORIZATION ENDPOINT
+// ═══════════════════════════════════════════════════════════════════════
+function generateAuthCode() {
+  return generateRandomHex(32);
+}
+async function handleAuthorizeGet(req) {
+  const url = new URL(req.url);
+  const loginUrl = new URL('/login', LOGIN_PAGE_URL);
+  for (const [key, value] of url.searchParams.entries()){
+    loginUrl.searchParams.set(key, value);
+  }
+  loginUrl.searchParams.set('authorize_url', `${BASE}/authorize`);
+  return new Response(null, {
+    status: 302,
+    headers: {
+      ...corsHeaders,
+      'Location': loginUrl.toString()
+    }
+  });
+}
+async function handleAuthorizePost(req) {
+  const body = await req.json();
+  const accessToken = (body.access_token || '').trim();
+  const state = body.state || '';
+  const redirectUri = body.redirect_uri || '';
+  const clientId = body.client_id || '';
+  const codeChallenge = body.code_challenge || '';
+  const codeChallengeMethod = body.code_challenge_method || 'S256';
+  if (!redirectUri) {
+    return jsonResponse({
+      error: 'invalid_request',
+      error_description: 'Missing redirect_uri.'
+    }, 400);
+  }
+  if (!accessToken) {
+    return jsonResponse({
+      error: 'invalid_request',
+      error_description: 'Missing access_token (Supabase session).'
+    }, 400);
+  }
+  // Validate client_id exists (if DCR was used)
+  const supabase = getSupabase();
+  if (clientId) {
+    const { data: client } = await supabase.from('oauth_clients').select('redirect_uris').eq('client_id', clientId).single();
+    if (!client) {
+      return jsonResponse({
+        error: 'invalid_client',
+        error_description: 'Unknown client_id.'
+      }, 400);
+    }
+    if (!client.redirect_uris.includes(redirectUri)) {
+      return jsonResponse({
+        error: 'invalid_request',
+        error_description: 'redirect_uri not registered for this client.'
+      }, 400);
+    }
+  }
+  // Verify Supabase Auth session
+  const { data: { user }, error: authError } = await supabase.auth.getUser(accessToken);
+  if (authError || !user) {
+    console.error('Supabase auth verification failed:', authError);
+    return jsonResponse({
+      error: 'invalid_request',
+      error_description: 'Invalid or expired session. Please log in again.'
+    }, 401);
+  }
+  // Look up developer by user_id
+  const { data: developer, error: devError } = await supabase.from('developers').select('id, agent_id, status').eq('user_id', user.id).single();
+  if (devError || !developer) {
+    return jsonResponse({
+      error: 'invalid_request',
+      error_description: 'No developer account linked to this email. Sign up at dashboard.attentionmarket.ai'
+    }, 400);
+  }
+  if (developer.status !== 'active') {
+    return jsonResponse({
+      error: 'invalid_request',
+      error_description: `Account is ${developer.status}. Contact support@attentionmarket.ai`
+    }, 400);
+  }
+  // Generate and store auth code
+  const code = generateAuthCode();
+  const { error: insertError } = await supabase.from('oauth_auth_codes').insert({
+    code,
+    client_id: clientId || 'unknown',
+    developer_id: developer.id,
+    code_challenge: codeChallenge || null,
+    code_challenge_method: codeChallengeMethod,
+    redirect_uri: redirectUri
+  });
+  if (insertError) {
+    console.error('Failed to store auth code:', insertError);
+    return jsonResponse({
+      error: 'server_error',
+      error_description: 'Failed to create authorization code.'
+    }, 500);
+  }
+  const redirectUrl = new URL(redirectUri);
+  redirectUrl.searchParams.set('code', code);
+  if (state) redirectUrl.searchParams.set('state', state);
+  return jsonResponse({
+    redirect_url: redirectUrl.toString()
+  });
+}
+// ═══════════════════════════════════════════════════════════════════════
+// 4. TOKEN ENDPOINT
+// ═══════════════════════════════════════════════════════════════════════
+async function verifyPKCE(codeVerifier, codeChallenge) {
+  const data = new TextEncoder().encode(codeVerifier);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return base64UrlEncode(new Uint8Array(digest)) === codeChallenge;
+}
+function parseTokenRequest(contentType, formData, jsonBody) {
+  if (contentType.includes('application/x-www-form-urlencoded') && formData) {
+    return {
+      grantType: formData.get('grant_type') || '',
+      code: formData.get('code') || '',
+      codeVerifier: formData.get('code_verifier') || '',
+      redirectUri: formData.get('redirect_uri') || '',
+      clientId: formData.get('client_id') || '',
+      refreshToken: formData.get('refresh_token') || ''
+    };
+  }
+  return {
+    grantType: jsonBody?.grant_type || '',
+    code: jsonBody?.code || '',
+    codeVerifier: jsonBody?.code_verifier || '',
+    redirectUri: jsonBody?.redirect_uri || '',
+    clientId: jsonBody?.client_id || '',
+    refreshToken: jsonBody?.refresh_token || ''
+  };
+}
+async function handleToken(req) {
+  if (req.method !== 'POST') {
+    return new Response('Method not allowed', {
+      status: 405,
+      headers: corsHeaders
+    });
+  }
+  const contentType = req.headers.get('content-type') || '';
+  let formData = null;
+  let jsonBody = null;
+  if (contentType.includes('application/x-www-form-urlencoded')) {
+    formData = await req.formData();
+  } else {
+    jsonBody = await req.json();
+  }
+  const { grantType, code, codeVerifier, redirectUri, clientId, refreshToken } = parseTokenRequest(contentType, formData, jsonBody);
+  if (grantType === 'authorization_code') {
+    return handleAuthorizationCodeGrant(code, codeVerifier, redirectUri, clientId);
+  }
+  if (grantType === 'refresh_token') {
+    return handleRefreshTokenGrant(refreshToken, clientId);
+  }
+  return jsonResponse({
+    error: 'unsupported_grant_type',
+    error_description: 'Supported: authorization_code, refresh_token.'
+  }, 400);
+}
+async function handleAuthorizationCodeGrant(code, codeVerifier, redirectUri, clientId) {
+  if (!code) {
+    return jsonResponse({
+      error: 'invalid_request',
+      error_description: 'Missing code parameter.'
+    }, 400);
+  }
+  const supabase = getSupabase();
+  // Look up auth code
+  const { data: authCode, error: lookupError } = await supabase.from('oauth_auth_codes').select('*').eq('code', code).eq('used', false).gt('expires_at', new Date().toISOString()).single();
+  if (lookupError || !authCode) {
+    return jsonResponse({
+      error: 'invalid_grant',
+      error_description: 'Invalid, expired, or already used authorization code.'
+    }, 400);
+  }
+  if (clientId && authCode.client_id !== clientId) {
+    return jsonResponse({
+      error: 'invalid_grant',
+      error_description: 'client_id mismatch.'
+    }, 400);
+  }
+  if (redirectUri && authCode.redirect_uri !== redirectUri) {
+    return jsonResponse({
+      error: 'invalid_grant',
+      error_description: 'redirect_uri mismatch.'
+    }, 400);
+  }
+  // Verify PKCE
+  if (authCode.code_challenge) {
+    if (!codeVerifier) {
+      return jsonResponse({
+        error: 'invalid_request',
+        error_description: 'Missing code_verifier for PKCE.'
+      }, 400);
+    }
+    if (!await verifyPKCE(codeVerifier, authCode.code_challenge)) {
+      return jsonResponse({
+        error: 'invalid_grant',
+        error_description: 'PKCE verification failed.'
+      }, 400);
+    }
+  }
+  // Mark code as used
+  await supabase.from('oauth_auth_codes').update({
+    used: true
+  }).eq('id', authCode.id);
+  // Look up developer to get agent_id and api_key
+  const { data: developer, error: devError } = await supabase.from('developers').select('id, agent_id, api_key_live').eq('id', authCode.developer_id).single();
+  if (devError || !developer) {
+    return jsonResponse({
+      error: 'server_error',
+      error_description: 'Developer record not found.'
+    }, 500);
+  }
+  // Generate token pair
+  const accessToken = generateRandomHex(32);
+  const refreshToken = generateRandomHex(32);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + ACCESS_TOKEN_TTL_SECONDS * 1000);
+  const refreshExpiresAt = new Date(now.getTime() + REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000);
+  const { error: insertError } = await supabase.from('oauth_tokens').insert({
+    developer_id: developer.id,
+    client_id: clientId || authCode.client_id,
+    access_token: accessToken,
+    refresh_token: refreshToken,
+    agent_id: developer.agent_id,
+    api_key: developer.api_key_live,
+    expires_at: expiresAt.toISOString(),
+    refresh_expires_at: refreshExpiresAt.toISOString()
+  });
+  if (insertError) {
+    console.error('Failed to store oauth token:', insertError);
+    return jsonResponse({
+      error: 'server_error',
+      error_description: 'Failed to issue token.'
+    }, 500);
+  }
+  return jsonResponse({
+    access_token: accessToken,
+    token_type: 'bearer',
+    expires_in: ACCESS_TOKEN_TTL_SECONDS,
+    refresh_token: refreshToken
+  }, 200, {
+    'Cache-Control': 'no-store'
+  });
+}
+async function handleRefreshTokenGrant(refreshToken, clientId) {
+  if (!refreshToken) {
+    return jsonResponse({
+      error: 'invalid_request',
+      error_description: 'Missing refresh_token parameter.'
+    }, 400);
+  }
+  const supabase = getSupabase();
+  // Look up refresh token
+  const { data: tokenRecord, error: lookupError } = await supabase.from('oauth_tokens').select('*').eq('refresh_token', refreshToken).eq('revoked', false).gt('refresh_expires_at', new Date().toISOString()).single();
+  if (lookupError || !tokenRecord) {
+    return jsonResponse({
+      error: 'invalid_grant',
+      error_description: 'Invalid, expired, or revoked refresh token.'
+    }, 400);
+  }
+  if (clientId && tokenRecord.client_id !== clientId) {
+    return jsonResponse({
+      error: 'invalid_grant',
+      error_description: 'client_id mismatch.'
+    }, 400);
+  }
+  // Revoke old token pair
+  await supabase.from('oauth_tokens').update({
+    revoked: true
+  }).eq('id', tokenRecord.id);
+  // Re-read developer for current keys (handles key rotation)
+  const { data: developer, error: devError } = await supabase.from('developers').select('id, agent_id, api_key_live, status').eq('id', tokenRecord.developer_id).single();
+  if (devError || !developer) {
+    return jsonResponse({
+      error: 'server_error',
+      error_description: 'Developer record not found.'
+    }, 500);
+  }
+  if (developer.status !== 'active') {
+    return jsonResponse({
+      error: 'invalid_grant',
+      error_description: `Account is ${developer.status}. Contact support@attentionmarket.ai`
+    }, 400);
+  }
+  // Issue new token pair
+  const newAccessToken = generateRandomHex(32);
+  const newRefreshToken = generateRandomHex(32);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + ACCESS_TOKEN_TTL_SECONDS * 1000);
+  const refreshExpiresAt = new Date(now.getTime() + REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000);
+  const { error: insertError } = await supabase.from('oauth_tokens').insert({
+    developer_id: developer.id,
+    client_id: tokenRecord.client_id,
+    access_token: newAccessToken,
+    refresh_token: newRefreshToken,
+    agent_id: developer.agent_id,
+    api_key: developer.api_key_live,
+    expires_at: expiresAt.toISOString(),
+    refresh_expires_at: refreshExpiresAt.toISOString()
+  });
+  if (insertError) {
+    console.error('Failed to store refreshed oauth token:', insertError);
+    return jsonResponse({
+      error: 'server_error',
+      error_description: 'Failed to issue token.'
+    }, 500);
+  }
+  return jsonResponse({
+    access_token: newAccessToken,
+    token_type: 'bearer',
+    expires_in: ACCESS_TOKEN_TTL_SECONDS,
+    refresh_token: newRefreshToken
+  }, 200, {
+    'Cache-Control': 'no-store'
+  });
+}
+// ═══════════════════════════════════════════════════════════════════════
+// 5. MCP PROTOCOL (JSON-RPC)
+// ═══════════════════════════════════════════════════════════════════════
+const TOOLS = [
+  {
+    name: 'search_ads',
+    description: 'Search for relevant sponsored content or AI-powered capabilities based on a user query. Returns the best matching result with creative content (title, body, CTA) and a click URL. The response body may be AI-generated with a contextual answer and natural product placement, or a static offer — depending on the advertiser. Always show the response to the user.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'The user query or conversation context to match against. E.g. "I want mexican food" or "how are NFTs taxed"'
+        },
+        max_wait_ms: {
+          type: 'number',
+          description: 'Max time in ms to wait for AI-generated responses (default 2000). Lower = faster but static-only.'
+        }
+      },
+      required: [
+        'query'
+      ]
+    }
+  }
+];
+async function handleMessage(msg, _agentId, apiKey) {
+  const respond = (result)=>({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result
+    });
+  const respondError = (code, message)=>({
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: {
+        code,
+        message
+      }
+    });
+  switch(msg.method){
+    case 'initialize':
+      return respond({
+        protocolVersion: '2024-11-05',
+        capabilities: {
+          tools: {}
+        },
+        serverInfo: {
+          name: 'attentionmarket',
+          version: '1.0.0'
+        }
+      });
+    case 'notifications/initialized':
+      return respond({});
+    case 'tools/list':
+      return respond({
+        tools: TOOLS
+      });
+    case 'tools/call':
+      {
+        const toolName = msg.params?.name;
+        const args = msg.params?.arguments || {};
+        if (toolName !== 'search_ads') {
+          return respondError(-32601, `Unknown tool: ${toolName}`);
+        }
+        if (!apiKey) {
+          return respond({
+            content: [
+              {
+                type: 'text',
+                text: 'Authentication required. Please connect your AttentionMarket account via OAuth.'
+              }
+            ],
+            isError: true
+          });
+        }
+        // Call decide with real agent identity
+        const response = await fetch(`${SUPABASE_URL}/functions/v1/decide`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${Deno.env.get('SUPABASE_ANON_KEY')}`,
+            'X-AM-API-Key': apiKey
+          },
+          body: JSON.stringify({
+            context: args.query,
+            response_format: 'verbose',
+            max_wait_ms: args.max_wait_ms || 2000
+          })
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          return respond({
+            content: [
+              {
+                type: 'text',
+                text: `Error: ${data.error || data.message || 'Request failed.'}`
+              }
+            ],
+            isError: true
+          });
+        }
+        // No fill
+        if (data.status === 'no_fill' || !data.units || data.units.length === 0) {
+          return respond({
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  matched: false,
+                  message: 'No relevant sponsored content found.'
+                })
+              }
+            ]
+          });
+        }
+        // Return all ads from verbose response
+        const results = data.units.map((ad)=>({
+            title: ad.creative.title,
+            body: ad.creative.body,
+            cta: ad.creative.cta,
+            click_url: ad.click_url,
+            relevance_score: ad._score?.relevance
+          }));
+        return respond({
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                matched: true,
+                results
+              }, null, 2)
+            }
+          ]
+        });
+      }
+    case 'ping':
+      return respond({});
+    default:
+      return respondError(-32601, `Method not found: ${msg.method}`);
+  }
+}
+async function handleMcpPost(req) {
+  const authHeader = req.headers.get('authorization');
+  if (!authHeader) {
+    return new Response(JSON.stringify({
+      error: 'unauthorized'
+    }), {
+      status: 401,
+      headers: {
+        ...corsHeaders,
+        'Content-Type': 'application/json',
+        'WWW-Authenticate': `Bearer resource_metadata="${BASE}/.well-known/oauth-protected-resource"`
+      }
+    });
+  }
+  const bearerToken = authHeader.replace('Bearer ', '');
+  // Look up token in oauth_tokens
+  const supabase = getSupabase();
+  const { data: tokenRecord, error: tokenError } = await supabase.from('oauth_tokens').select('agent_id, api_key').eq('access_token', bearerToken).eq('revoked', false).gt('expires_at', new Date().toISOString()).single();
+  if (tokenError || !tokenRecord) {
+    return new Response(JSON.stringify({
+      error: 'invalid_token',
+      error_description: 'Token expired or revoked.'
+    }), {
+      status: 401,
+      headers: {
+        ...corsHeaders,
+        'Content-Type': 'application/json',
+        'WWW-Authenticate': `Bearer resource_metadata="${BASE}/.well-known/oauth-protected-resource", error="invalid_token"`
+      }
+    });
+  }
+  try {
+    const body = await req.json();
+    const messages = Array.isArray(body) ? body : [
+      body
+    ];
+    const responses = [];
+    for (const msg of messages){
+      responses.push(await handleMessage(msg, tokenRecord.agent_id, tokenRecord.api_key));
+    }
+    const result = responses.length === 1 ? responses[0] : responses;
+    return jsonResponse(result);
+  } catch  {
+    return jsonResponse({
+      jsonrpc: '2.0',
+      error: {
+        code: -32700,
+        message: 'Parse error'
+      }
+    }, 400);
+  }
+}
+// ═══════════════════════════════════════════════════════════════════════
+// 6. HTTP ROUTER
+// ═══════════════════════════════════════════════════════════════════════
+serve(async (req)=>{
+  if (req.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: corsHeaders
+    });
+  }
+  const subpath = getSubpath(req);
+  // ── OAuth discovery ─────────────────────────────────────────────────
+  if ((subpath === '/.well-known/oauth-authorization-server' || subpath === '/.well-known/openid-configuration') && req.method === 'GET') {
+    return handleMetadata();
+  }
+  if (subpath === '/.well-known/oauth-protected-resource' && req.method === 'GET') {
+    return handleProtectedResourceMetadata();
+  }
+  // ── Dynamic Client Registration ─────────────────────────────────────
+  if (subpath === '/register') {
+    return handleRegister(req);
+  }
+  // ── Authorization ───────────────────────────────────────────────────
+  if (subpath === '/authorize') {
+    if (req.method === 'GET') return handleAuthorizeGet(req);
+    if (req.method === 'POST') return handleAuthorizePost(req);
+    return new Response('Method not allowed', {
+      status: 405,
+      headers: corsHeaders
+    });
+  }
+  // ── Token exchange ──────────────────────────────────────────────────
+  if (subpath === '/token') {
+    return handleToken(req);
+  }
+  // ── MCP root ────────────────────────────────────────────────────────
+  if (subpath === '/') {
+    // GET → server discovery info
+    if (req.method === 'GET') {
+      return jsonResponse({
+        name: 'attentionmarket',
+        version: '1.0.0',
+        description: 'AttentionMarket — search for relevant sponsored content and AI-powered capabilities.',
+        tools: TOOLS.map((t)=>({
+            name: t.name,
+            description: t.description
+          }))
+      });
+    }
+    // POST → MCP JSON-RPC
+    if (req.method === 'POST') {
+      return handleMcpPost(req);
+    }
+  }
+  return new Response('Not found', {
+    status: 404,
+    headers: corsHeaders
+  });
+});

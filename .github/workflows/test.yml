@@ -1,0 +1,50 @@
+name: Test & Lint
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: denoland/setup-deno@v1
+        with:
+          deno-version: v1.x
+
+      - name: Type check all functions
+        run: |
+          failed=0
+          for dir in supabase/functions/*/; do
+            func_name=$(basename "$dir")
+            if [ "$func_name" = "_shared" ]; then
+              continue
+            fi
+            echo "Checking $func_name..."
+            if ! deno check "supabase/functions/$func_name/index.ts" 2>&1; then
+              echo "::warning::Type check failed for $func_name"
+              failed=1
+            fi
+          done
+          if [ "$failed" -eq 1 ]; then
+            echo "::warning::Some functions failed type checking"
+          fi
+
+      - name: Check for hardcoded secrets
+        run: |
+          # Look for real API keys or tokens (not format examples like "am_live_...")
+          if grep -rn 'am_live_[a-f0-9]\{32\}\|am_test_[a-f0-9]\{32\}\|sk-[a-zA-Z0-9]\{20,\}' \
+            --include="*.ts" supabase/functions/; then
+            echo "::error::Possible hardcoded secret found!"
+            exit 1
+          fi
+          echo "No secrets found."
+
+      - name: Check for .env files
+        run: |
+          if find . -name ".env" -o -name ".env.local" -o -name ".env.production" | grep -q .; then
+            echo "::error::.env file found in repo — these should be in .gitignore"
+            exit 1
+          fi

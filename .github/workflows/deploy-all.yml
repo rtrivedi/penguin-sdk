@@ -1,0 +1,44 @@
+name: Deploy ALL Functions (Manual)
+
+# Manual trigger only — for initial setup or full redeploy
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "deploy-all" to confirm full deployment'
+        required: true
+
+jobs:
+  deploy-all:
+    runs-on: ubuntu-latest
+    if: github.event.inputs.confirm == 'deploy-all'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Link project
+        run: supabase link --project-ref ${{ secrets.SUPABASE_PROJECT_REF }}
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+      - name: Apply migrations
+        run: supabase db push
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+      - name: Deploy all edge functions
+        run: |
+          for dir in supabase/functions/*/; do
+            func_name=$(basename "$dir")
+            if [ "$func_name" = "_shared" ]; then
+              continue
+            fi
+            echo "::group::Deploying $func_name"
+            supabase functions deploy "$func_name" --no-verify-jwt
+            echo "::endgroup::"
+          done
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}

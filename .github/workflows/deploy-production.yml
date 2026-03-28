@@ -1,0 +1,63 @@
+name: Deploy Edge Functions to Production
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'supabase/functions/**'
+      - 'supabase/migrations/**'
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2  # Need HEAD~1 for diff
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Link project
+        run: supabase link --project-ref ${{ secrets.SUPABASE_PROJECT_REF }}
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+      - name: Apply migrations
+        run: supabase db push
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+      - name: Determine which functions to deploy
+        id: changes
+        run: |
+          # Get changed files
+          changed_files=$(git diff --name-only HEAD~1 HEAD -- supabase/functions/ || true)
+
+          # If _shared changed, deploy ALL functions
+          if echo "$changed_files" | grep -q 'supabase/functions/_shared/'; then
+            echo "Shared modules changed — deploying all functions"
+            functions=$(ls -d supabase/functions/*/ | xargs -n1 basename | grep -v _shared | tr '\n' ' ')
+          else
+            # Only deploy changed function directories
+            functions=$(echo "$changed_files" \
+              | grep -oP 'supabase/functions/\K[^/]+' \
+              | grep -v '_shared' \
+              | sort -u \
+              | tr '\n' ' ')
+          fi
+
+          echo "functions=$functions" >> "$GITHUB_OUTPUT"
+          echo "Deploying: $functions"
+
+      - name: Deploy functions
+        if: steps.changes.outputs.functions != ''
+        run: |
+          for func in ${{ steps.changes.outputs.functions }}; do
+            echo "::group::Deploying $func"
+            supabase functions deploy "$func" --no-verify-jwt
+            echo "::endgroup::"
+          done
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
