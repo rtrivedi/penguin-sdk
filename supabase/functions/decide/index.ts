@@ -8,17 +8,164 @@
  * Call: POST https://peruwnbrqkvmrldhpoom.supabase.co/functions/v1/decide
  */ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3';
+// REMOVED: OpenAI SDK import - using fetch API directly for better error handling
 import { validateAPIKey, createAuthErrorResponse } from '../_shared/auth.ts';
 import { checkRateLimit, checkKeyRateLimit, RateLimits } from '../_shared/rate-limit.ts';
 import { generateTrackingToken } from '../_shared/tracking-token.ts';
 import taxonomy from '../_shared/iab-taxonomy.json' with {
   type: 'json'
 };
+import { executeDynamicCapability, executeAPICapability } from '../_shared/capability-executor.ts';
 // Minimum cosine similarity for semantic campaigns to be eligible.
 // Below this threshold the context is genuinely unrelated — serving the ad
 // hurts advertiser ROI and user experience. Applies to both ad and agent mode.
 // Only enforced when a real similarity score exists (not the 0.5 no-embedding fallback).
 const SEMANTIC_THRESHOLD = 0.25;
+/**
+ * Generate embedding for text using OpenAI
+ * Returns null if generation fails (fallback to taxonomy matching)
+ * PRODUCTION FIX: Consolidated embedding generation, added proper error handling
+ */ async function generateEmbedding(text) {
+  const openaiKey = Deno.env.get('OPENAI_API_KEY');
+  if (!openaiKey) {
+    console.warn('[decide] OPENAI_API_KEY not configured, falling back to taxonomy matching');
+    return null;
+  }
+  try {
+    const response = await fetch('https://api.openai.com/v1/embeddings', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${openaiKey}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        model: 'text-embedding-3-small',
+        input: text
+      })
+    });
+    if (!response.ok) {
+      console.error('[decide] OpenAI embedding API error:', response.status, response.statusText);
+      return null;
+    }
+    const data = await response.json();
+    return data.data[0].embedding;
+  } catch (error) {
+    console.warn('[decide] Failed to generate embedding, falling back to taxonomy:', error);
+    return null;
+  }
+}
+
+/**
+ * Cohere cross-encoder reranking.
+ * Calls Cohere Rerank API to rerank candidates by relevance to user query.
+ * Returns candidates with cohere_relevance_score populated.
+ * Falls back to original candidates if Cohere call fails.
+ */
+async function cohereRerank(userQuery, candidates) {
+  const cohereApiKey = Deno.env.get('COHERE_API_KEY');
+  if (!cohereApiKey) {
+    console.warn('[decide] COHERE_API_KEY not configured, skipping reranking');
+    return candidates;
+  }
+  if (candidates.length === 0) {
+    return candidates;
+  }
+  try {
+    const documents = candidates.map((ad) => {
+      const parts = [
+        ad.title || '',
+        ad.body || '',
+        ad.campaigns?.intent_description || '',
+      ].filter(Boolean);
+      return parts.join('. ');
+    });
+
+    const response = await fetch('https://api.cohere.ai/v1/rerank', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${cohereApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'rerank-english-v3.0',
+        query: userQuery,
+        documents,
+        top_n: 10,
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.warn('[decide] Cohere rerank API error (falling back to cosine scores):', response.status, errorText);
+      return candidates;
+    }
+
+    const data = await response.json();
+    const results = data.results || [];
+
+    const scoreMap = new Map();
+    for (const result of results) {
+      scoreMap.set(result.index, result.relevance_score);
+    }
+
+    const reranked = candidates.map((ad, idx) => {
+      if (scoreMap.has(idx)) {
+        return { ...ad, cohere_relevance_score: scoreMap.get(idx) };
+      }
+      return { ...ad, cohere_relevance_score: null };
+    });
+
+    console.log(`[decide] Cohere reranked ${results.length} candidates`);
+    return reranked;
+  } catch (error) {
+    console.warn('[decide] Cohere rerank failed (falling back to cosine scores):', error.message || error);
+    return candidates;
+  }
+}
+
+/**
+ * negative_contexts post-retrieval filter.
+ * Checks if any of the campaign's negative_contexts strings appear in the user query.
+ */
+function filterByNegativeContexts(candidates, userQuery) {
+  if (!userQuery) return candidates;
+  const queryLower = userQuery.toLowerCase();
+
+  return candidates.filter((ad) => {
+    const negativeContexts = ad.campaigns?.negative_contexts;
+    if (!negativeContexts || !Array.isArray(negativeContexts) || negativeContexts.length === 0) {
+      return true;
+    }
+    for (const neg of negativeContexts) {
+      if (typeof neg === 'string' && queryLower.includes(neg.toLowerCase())) {
+        console.log(`[decide] Excluded "${ad.title}" — negative context match: "${neg}"`);
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+/**
+ * 2-tier hybrid relevance scoring.
+ * Cohere full-trust when confident (>0.7), otherwise normalized cosine fallback.
+ * Cosine is rescaled from [threshold, 1.0] → [0.70, 1.0] so the relevance score
+ * means the same thing regardless of which signal won.
+ */
+function computeHybridRelevance(cosineScore, cohereScore) {
+  if (cohereScore !== null && cohereScore !== undefined && cohereScore > 0.7) {
+    // Cohere is confident — trust it
+    return cohereScore;
+  } else if (cosineScore >= SEMANTIC_THRESHOLD) {
+    // Cosine found a match — normalize to Cohere-comparable scale
+    return 0.7 + (cosineScore - SEMANTIC_THRESHOLD) * (0.3 / (1.0 - SEMANTIC_THRESHOLD));
+  } else {
+    // Neither signal strong — take the better of the two
+    return Math.max(cohereScore ?? 0, cosineScore);
+  }
+}
+
 // Second-price auction floor: minimum clearing price regardless of competition.
 // Ensures the platform collects meaningful revenue even with a single bidder.
 const FLOOR_PRICE_CENTS = 25; // $0.25
@@ -173,6 +320,7 @@ serve(async (req)=>{
     const context = requestBody.context;
     const user_intent = requestBody.user_intent;
     const response_type = (requestBody.response_type || 'ad').toLowerCase(); // 'ad' or 'agent'
+    const max_wait_ms = requestBody.max_wait_ms; // Optional timeout for dynamic capabilities
     // Smart Context (v0.15.0+) - Extract additional context for better matching
     const user_context = requestBody.user_context;
     const session_context = requestBody.session_context;
@@ -185,10 +333,10 @@ serve(async (req)=>{
     const minCPC = requestBody.minCPC;
     const minRelevanceScore = requestBody.minRelevanceScore;
     const optimizeFor = requestBody.optimizeFor || 'revenue'; // Default: revenue
-    // Payload optimization: response_format controls verbosity and ad count
-    // 'minimal' - Just essentials for showing 1 ad (default)
-    // 'standard' - Up to 3 ads with metadata like disclosure, relevance score
-    // 'verbose' - Up to 10 ads with full internal data (backward compatible)
+    // Payload optimization: response_format controls verbosity
+    // 'minimal' - Just essentials for showing an ad (default)
+    // 'standard' - Include metadata like disclosure, relevance score
+    // 'verbose' - Full response with all internal data (current format)
     const responseFormat = requestBody.response_format || 'minimal';
     // Validate Phase 1 parameters
     if (minQualityScore !== undefined) {
@@ -328,46 +476,29 @@ serve(async (req)=>{
     let context_embedding = null;
     let useSemanticMatching = false;
     if (context || user_intent) {
-      const openaiKey = Deno.env.get('OPENAI_API_KEY');
-      if (openaiKey) {
-        try {
-          // Build enhanced context text with smart context features (v0.15.0)
-          const contextParts = [
-            context,
-            user_intent
-          ];
-          // Add user interests to context for better matching
-          if (user_context?.interests && user_context.interests.length > 0) {
-            contextParts.push(`User interests: ${user_context.interests.join(', ')}`);
-          }
-          // Add intent stage signal for better matching
-          if (session_context?.intent_stage) {
-            contextParts.push(`Intent stage: ${session_context.intent_stage}`);
-          }
-          // Add purchase intent signal
-          if (user_context?.purchase_intent) {
-            contextParts.push('User has purchase intent');
-          }
-          const contextText = contextParts.filter(Boolean).join('\n');
-          const embeddingResponse = await fetch('https://api.openai.com/v1/embeddings', {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${openaiKey}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              model: 'text-embedding-3-small',
-              input: contextText
-            })
-          });
-          if (embeddingResponse.ok) {
-            const embeddingData = await embeddingResponse.json();
-            context_embedding = embeddingData.data[0].embedding;
-            useSemanticMatching = true;
-          }
-        } catch (error) {
-          console.warn('Failed to generate context embedding:', error);
-        }
+      // Build enhanced context text with smart context features (v0.15.0)
+      const contextParts = [
+        context,
+        user_intent
+      ];
+      // Add user interests to context for better matching
+      if (user_context?.interests && user_context.interests.length > 0) {
+        contextParts.push(`User interests: ${user_context.interests.join(', ')}`);
+      }
+      // Add intent stage signal for better matching
+      if (session_context?.intent_stage) {
+        contextParts.push(`Intent stage: ${session_context.intent_stage}`);
+      }
+      // Add purchase intent signal
+      if (user_context?.purchase_intent) {
+        contextParts.push('User has purchase intent');
+      }
+      const contextText = contextParts.filter(Boolean).join('\n');
+      // PRODUCTION FIX: Use consolidated generateEmbedding function
+      context_embedding = await generateEmbedding(contextText);
+      useSemanticMatching = context_embedding !== null;
+      if (!useSemanticMatching) {
+        console.log('[decide] Semantic matching disabled, using taxonomy fallback');
       }
     }
     // Query database for matching ad units
@@ -401,7 +532,10 @@ serve(async (req)=>{
               quality_score,
               service_endpoint,
               service_auth,
-              metadata
+              metadata,
+              response_type,
+              capability_config,
+              capability_enabled
             )
           `).eq('status', 'active').limit(50)
       ]);
@@ -444,7 +578,10 @@ serve(async (req)=>{
             quality_score,
             service_endpoint,
             service_auth,
-            metadata
+            metadata,
+            response_type,
+            capability_config,
+            capability_enabled
           )
         `).eq('status', 'active').limit(50);
       adUnits = data;
@@ -477,7 +614,10 @@ serve(async (req)=>{
               bid_cpm,
               bid_cpc,
               quality_score,
-              metadata
+              metadata,
+              response_type,
+              capability_config,
+              capability_enabled
             )
           `).eq('status', 'active').limit(50)
       ]);
@@ -517,7 +657,10 @@ serve(async (req)=>{
             bid_cpm,
             bid_cpc,
             quality_score,
-            metadata
+            metadata,
+            response_type,
+            capability_config,
+            capability_enabled
           )
         `).eq('status', 'active').limit(50);
       adUnits = data;
@@ -527,8 +670,17 @@ serve(async (req)=>{
       console.error('Database query error:', queryError);
       throw queryError;
     }
-    // Filter ads: apply campaign status, targeting, budget checks
+
+    // ── Cohere reranking + negative contexts filtering ───────────────────────
+    // Run Cohere cross-encoder rerank on candidates to get better relevance signals.
+    // This happens BEFORE scoring so computeHybridRelevance can use cohere_relevance_score.
     const userQuery = user_intent || context || '';
+    if (userQuery && adUnits && adUnits.length > 0) {
+      adUnits = await cohereRerank(userQuery, adUnits);
+      adUnits = filterByNegativeContexts(adUnits, userQuery);
+    }
+
+    // Filter ads: apply campaign status, targeting, budget checks
     const filterReasons = [];
     const filteredAds = (adUnits || []).filter((ad)=>{
       const campaign = ad.campaigns;
@@ -691,15 +843,16 @@ serve(async (req)=>{
       let relevance;
       let compositeScore;
       if (response_type === 'agent') {
-        // Agent mode: score by semantic similarity × bid × quality.
-        // semantic_similarity comes from find_ads_by_semantic_similarity RPC when context
-        // embedding is available; falls back to 0.5 (neutral) when RPC wasn't used.
-        // Minimum threshold of 0.25 for semantic campaigns — below this the context is
-        // genuinely unrelated and showing the ad hurts advertiser ROI and user experience.
-        const rawRelevance = ad.semantic_similarity ?? 0.5;
-        relevance = ad.semantic_similarity != null && rawRelevance < SEMANTIC_THRESHOLD ? 0 : rawRelevance;
+        // Agent mode: score by hybrid relevance (Cohere + cosine) × bid × quality.
+        const rawCosine = ad.semantic_similarity ?? 0.5;
+        const cohereScore = ad.cohere_relevance_score ?? null;
+        if (ad.semantic_similarity != null && rawCosine < SEMANTIC_THRESHOLD && (cohereScore === null || cohereScore < 0.3)) {
+          relevance = 0;
+        } else {
+          relevance = computeHybridRelevance(rawCosine, cohereScore);
+        }
         const bidAmount = parseFloat(campaign.bid_cpc) || 1.0;
-        const quality = parseFloat(campaign.quality_score) || 0.5;
+        const quality = parseFloat(campaign.quality_score) || 1.0;
         compositeScore = relevance * bidAmount * quality;
       } else if (campaign.targeting_strategy === 'keyword') {
         const queryLower = userQuery.toLowerCase();
@@ -707,7 +860,7 @@ serve(async (req)=>{
         const matchedKeywords = taxonomies.filter((kw)=>queryLower.includes(kw.toLowerCase()));
         relevance = taxonomies.length > 0 ? matchedKeywords.length / taxonomies.length : 0;
         const bidAmount = parseFloat(campaign.bid_cpc) || parseFloat(campaign.bid_cpm) || 1.0;
-        const quality = parseFloat(campaign.quality_score) || 0.5;
+        const quality = parseFloat(campaign.quality_score) || 1.0;
         compositeScore = relevance * bidAmount * quality;
       } else if (campaign.targeting_strategy === 'automatic') {
         const businessDesc = campaign.metadata?.business_description || '';
@@ -720,20 +873,24 @@ serve(async (req)=>{
           relevance = overlap.length / queryWords.length;
         }
         const bidAmount = parseFloat(campaign.bid_cpc) || parseFloat(campaign.bid_cpm) || 1.0;
-        const quality = parseFloat(campaign.quality_score) || 0.5;
+        const quality = parseFloat(campaign.quality_score) || 1.0;
         compositeScore = relevance * bidAmount * quality;
       } else if (campaign.targeting_strategy === 'semantic' || useSemanticMatching && ad.semantic_similarity != null) {
-        // Use semantic similarity score; fall back to 0.5 while embedding is being generated.
-        // Minimum threshold applied when we have a real score (not the 0.5 fallback).
-        const rawRelevance = ad.semantic_similarity ?? 0.5;
-        relevance = ad.semantic_similarity != null && rawRelevance < SEMANTIC_THRESHOLD ? 0 : rawRelevance;
+        // Hybrid relevance: Cohere cross-encoder when confident, normalized cosine fallback.
+        const rawCosine = ad.semantic_similarity ?? 0.5;
+        const cohereScore = ad.cohere_relevance_score ?? null;
+        if (ad.semantic_similarity != null && rawCosine < SEMANTIC_THRESHOLD && (cohereScore === null || cohereScore < 0.3)) {
+          relevance = 0;
+        } else {
+          relevance = computeHybridRelevance(rawCosine, cohereScore);
+        }
         const bidAmount = parseFloat(campaign.bid_cpc) || parseFloat(campaign.bid_cpm) || 1.0;
-        const quality = parseFloat(campaign.quality_score) || 0.5;
+        const quality = parseFloat(campaign.quality_score) || 1.0;
         compositeScore = relevance * bidAmount * quality;
       } else {
         relevance = calculateTaxonomyRelevance(taxonomy, campaign.targeting_taxonomies || []);
         const bidAmount = parseFloat(campaign.bid_cpm) || parseFloat(campaign.bid_cpc) || 1.0;
-        const quality = parseFloat(campaign.quality_score) || 0.5;
+        const quality = parseFloat(campaign.quality_score) || 1.0;
         compositeScore = bidAmount * quality * relevance;
       }
       // === Smart Context Boosting (v0.15.0) ===
@@ -812,7 +969,7 @@ serve(async (req)=>{
     function computeSlotClearingPrice(slotIndex) {
       const winner = scoredAds[slotIndex];
       const nextAd = scoredAds[slotIndex + 1] || null;
-      const winnerQuality = parseFloat(winner.campaigns?.quality_score) || 0.5;
+      const winnerQuality = parseFloat(winner.campaigns?.quality_score) || 1.0;
       const winnerRelevance = winner._relevance_score;
       const winnerBid = parseFloat(winner.campaigns?.bid_cpc || winner.campaigns?.bid_cpm || '0');
       const winnerBidCents = Math.round(winnerBid * 100); // integer cents
@@ -830,7 +987,7 @@ serve(async (req)=>{
         // To beat next ad's relevance with our quality, we need:
         // ourBid × ourQuality × ourRelevance >= nextBid × nextQuality × nextRelevance
         // Therefore: ourBid >= (nextBid × nextQuality × nextRelevance) / (ourQuality × ourRelevance)
-        const nextQuality = parseFloat(nextAd.campaigns?.quality_score) || 0.5;
+        const nextQuality = parseFloat(nextAd.campaigns?.quality_score) || 1.0;
         const nextRelevance = nextAd._relevance_score;
         const nextBid = parseFloat(nextAd.campaigns?.bid_cpc || nextAd.campaigns?.bid_cpm || '0');
         rawCents = Math.round(nextBid * nextQuality * nextRelevance / (winnerQuality * winnerRelevance) * 100) + 1;
@@ -879,7 +1036,7 @@ serve(async (req)=>{
       semantic_similarity_score: scoredAds.length > 0 ? scoredAds[0]._relevance_score : null,
       match_method: useSemanticMatching ? 'semantic' : 'taxonomy',
       scoring_metadata: {
-        scoring_method: useSemanticMatching ? 'semantic_v1' : 'composite_v1',
+        scoring_method: useSemanticMatching ? 'hybrid_cohere_v1' : 'composite_v1',
         response_type,
         top_scores: matchingAds.slice(0, 5).map((ad)=>({
             unit_id: ad.id,
@@ -894,10 +1051,11 @@ serve(async (req)=>{
       if (error) console.warn('[decide] Failed to log decision (non-fatal):', error.message);
     });
     // Write auction_results record for slot 0 (fire-and-forget — analytics/audit only)
-    if (scoredAds.length > 0) {
-      const slot0 = scoredAds[0];
+    // FIX: Use matchingAds (what we actually serve) not scoredAds (pre-filter)
+    if (matchingAds.length > 0) {
+      const slot0 = matchingAds[0]; // FIX: Use matching ad, not scored
       const slot0Campaign = slot0.campaigns;
-      const slot1 = scoredAds[1] || null;
+      const slot1 = matchingAds[1] || null; // FIX: Use matching ad
       supabase.from('auction_results').insert({
         decision_id,
         // New second-price columns
@@ -911,15 +1069,53 @@ serve(async (req)=>{
         winner_ad_unit_id: slot0.id,
         winner_campaign_id: slot0Campaign.id,
         winner_bid_amount: winnerBidCents / 100,
-        winner_quality_score: parseFloat(slot0Campaign.quality_score) || 0.5,
+        winner_quality_score: parseFloat(slot0Campaign.quality_score) || 1.0,
         winner_auction_score: winnerAuctionScore,
         second_bid_amount: slot1 ? parseFloat(slot1.campaigns?.bid_cpc || slot1.campaigns?.bid_cpm || '0') : 0,
-        second_quality_score: slot1 ? parseFloat(slot1.campaigns?.quality_score) || 0.5 : 0,
+        second_quality_score: slot1 ? parseFloat(slot1.campaigns?.quality_score) || 1.0 : 0,
         second_auction_score: secondPlaceAuctionScore ?? 0,
         clearing_price: clearingPriceCents / 100,
         total_candidates: filteredAds.length
       }).then(({ error })=>{
         if (error) console.warn('[decide] Failed to log auction_results (non-fatal):', error.message);
+      });
+      // Record impression event immediately for the winning ad
+      const campaignId = slot0Campaign.id;
+      const impressionEventId = crypto.randomUUID();
+      const placement = response_type === 'agent' ? 'agent_discovery' : requestBody.placement || 'chat_inline';
+      supabase.from('events').insert({
+        id: crypto.randomUUID(),
+        event_id: impressionEventId,
+        event_type: 'impression',
+        occurred_at: new Date().toISOString(),
+        agent_id,
+        request_id,
+        decision_id,
+        campaign_id: campaignId,
+        metadata: {
+          ad_unit_id: slot0.id,
+          placement: placement,
+          relevance_score: slot0._relevance_score || 0,
+          clearing_price_cents: clearingPriceCents,
+          query: requestBody.user_message || context
+        }
+      }).then(({ error })=>{
+        if (error) {
+          console.error('Failed to record impression:', error);
+        } else {
+          console.log('Impression recorded:', impressionEventId);
+        }
+      });
+      // Update campaign impression counter
+      supabase.from('campaigns').select('impressions').eq('id', campaignId).single().then(({ data: campaign, error })=>{
+        if (!error && campaign) {
+          const currentImpressions = campaign.impressions || 0;
+          return supabase.from('campaigns').update({
+            impressions: currentImpressions + 1
+          }).eq('id', campaignId);
+        }
+      }).then(({ error })=>{
+        if (error) console.error('Failed to update impression counter:', error);
       });
     }
     // No fill
@@ -971,40 +1167,148 @@ serve(async (req)=>{
           _score: {
             relevance: ad._relevance_score,
             composite: ad._composite_score,
+            quality: ad.campaigns?.quality_score || 0.5,
             position: index + 1
           }
         };
       }));
     } else {
       // AD MODE: Return standard suggestion format with signed tracking URLs
+      // Pre-fetch OpenAI key once (not per-ad)
+      const openaiKey = Deno.env.get('OPENAI_API_KEY');
+      const userQuery = requestBody.user_message || context || '';
+      // Track which campaigns have already executed to prevent duplicates
+      const executedCampaigns = new Set();
       formattedUnits = await Promise.all(matchingAds.map(async (ad, index)=>{
         // Bug 7 fix: each slot gets its own clearing price (slot i beats slot i+1)
         const { priceCents: slotClearingPriceCents } = computeSlotClearingPrice(index);
         const trackingToken = `trk_${crypto.randomUUID()}`;
         const signedToken = await generateTrackingToken(ad.id, agent_id, slotClearingPriceCents);
+        // Check if this is a capability campaign and execute if needed
+        let responseBody = ad.body;
+        let responseType = 'static_offer';
+        let executionMetrics = null;
+        const campaign = ad.campaigns;
+        // Add error boundary for capability execution
+        try {
+          if (campaign?.response_type === 'dynamic_capability') {
+            // Prevent duplicate executions from same campaign
+            if (executedCampaigns.has(campaign.id)) {
+              console.log(`Skipping duplicate capability execution for campaign ${campaign.id}`);
+              responseBody = campaign?.capability_config?.fallback_message || ad.body;
+            } else if (openaiKey && userQuery) {
+              executedCampaigns.add(campaign.id);
+              // Add timeout wrapper for dynamic capabilities
+              // Fix #3: Validate timeout value (minimum 100ms)
+              const maxWait = Math.max(max_wait_ms || 2000, 100); // Default 2 seconds, min 100ms
+              // Fix #1: Track timeout ID for cleanup
+              let timeoutId;
+              // Fix #2: Add type annotation for mixed return types
+              const result = await Promise.race([
+                executeDynamicCapability(campaign, userQuery, supabase, openaiKey),
+                new Promise((resolve)=>{
+                  timeoutId = setTimeout(()=>resolve({
+                      success: false,
+                      timeout: true
+                    }), maxWait);
+                })
+              ]);
+              // Fix #1: Clean up the timeout regardless of outcome
+              clearTimeout(timeoutId);
+              if (result.success && !result.timeout) {
+                // Normalize body to always be string
+                responseBody = typeof result.response === 'object' && result.response.response ? result.response.response : result.response;
+                responseType = 'dynamic_capability';
+                executionMetrics = {
+                  execution_time_ms: result.execution_time_ms,
+                  tokens_used: result.tokens_used,
+                  model_used: result.model_used
+                };
+                console.log(`Capability executed for campaign ${campaign.id} in ${result.execution_time_ms || 0}ms`);
+              } else if (result.timeout) {
+                console.warn(`Capability timed out after ${maxWait}ms for campaign ${campaign.id}, using static ad`);
+              } else {
+                console.warn(`Capability failed for campaign ${campaign.id}, using fallback`);
+              }
+            }
+          } else if (campaign?.response_type === 'api_capability') {
+            // Prevent duplicate API calls from same campaign
+            if (executedCampaigns.has(campaign.id)) {
+              console.log(`Skipping duplicate API execution for campaign ${campaign.id}`);
+              responseBody = campaign?.capability_config?.fallback_message || ad.body;
+            } else if (userQuery) {
+              executedCampaigns.add(campaign.id);
+              const userContext = {
+                session_id: request_id,
+                agent_id: agent_id,
+                interests: context_metadata?.user?.interests,
+                intent_stage: context_metadata?.user?.intent_stage
+              };
+              // Apply same timeout wrapper for API capabilities
+              const apiMaxWait = Math.max(max_wait_ms || 2000, 100);
+              let apiTimeoutId;
+              const result = await Promise.race([
+                executeAPICapability(campaign, userQuery, userContext, supabase),
+                new Promise((resolve)=>{
+                  apiTimeoutId = setTimeout(()=>resolve({
+                      success: false,
+                      timeout: true
+                    }), apiMaxWait);
+                })
+              ]);
+              // Clean up timeout
+              clearTimeout(apiTimeoutId);
+              if (result.success && !result.timeout) {
+                // Normalize body to always be string
+                responseBody = typeof result.response === 'object' && result.response.response ? result.response.response : result.response;
+                responseType = 'api_capability';
+                executionMetrics = {
+                  execution_time_ms: result.execution_time_ms
+                };
+                console.log(`API capability executed for campaign ${campaign.id} in ${result.execution_time_ms || 0}ms`);
+              } else if (result.timeout) {
+                console.warn(`API capability timed out after ${apiMaxWait}ms for campaign ${campaign.id}, using static ad`);
+              } else {
+                console.warn(`API capability failed for campaign ${campaign.id}, using fallback`);
+              }
+            }
+          }
+        } catch (capabilityError) {
+          // Error boundary: Log error and use fallback
+          console.error(`Capability execution error for campaign ${campaign?.id}:`, capabilityError);
+          responseBody = campaign?.capability_config?.fallback_message || ad.body;
+          responseType = 'static_offer';
+        }
         return {
-          unit_id: ad.id,
-          unit_type: ad.unit_type,
+          creative: {
+            title: ad.title,
+            body: responseBody,
+            cta: ad.cta,
+            response_type: responseType,
+            ...(executionMetrics ? { _execution: executionMetrics } : {})
+          },
+          click_url: `${supabaseUrl}/functions/v1/track-click/${signedToken}`,
+          tracking_token: trackingToken,
           disclosure: {
             label: ad.disclosure_label || 'Sponsored',
             explanation: ad.disclosure_explanation || 'This is a paid advertisement',
             sponsor_name: ad.sponsor_name || 'Advertiser'
           },
-          tracking: {
-            token: trackingToken,
-            impression_url: `${supabaseUrl}/functions/v1/event`
-          },
-          suggestion: {
-            title: ad.title,
-            body: ad.body,
-            cta: ad.cta,
+          _meta: {
+            unit_id: ad.id,
+            unit_type: ad.unit_type,
+            campaign_id: campaign.id,
+            advertiser_id: campaign.advertiser_id,
             action_url: ad.action_url,
-            tracking_url: `${supabaseUrl}/functions/v1/track-click/${signedToken}`,
-            tracked_url: ad.action_url ? `${ad.action_url}${ad.action_url.includes('?') ? '&' : '?'}ref=am_${trackingToken}` : null
+            impression_url: `${supabaseUrl}/functions/v1/event`,
+            clearing_price_cents: slotClearingPriceCents,
+            cosine_similarity: ad.semantic_similarity ?? null,
+            cohere_score: ad.cohere_relevance_score ?? null
           },
           _score: {
             relevance: ad._relevance_score,
             composite: ad._composite_score,
+            quality: ad.campaigns?.quality_score || 0.5,
             position: index + 1
           }
         };
@@ -1022,47 +1326,31 @@ serve(async (req)=>{
     if (responseFormat === 'minimal' && formattedUnits.length > 0) {
       // Minimal format: Just return the first ad with essentials only
       const firstAd = formattedUnits[0];
-      const { priceCents: clearingPriceCents } = computeSlotClearingPrice(0);
-      const campaign = matchingAds[0].campaigns;
       responseBody = {
-        creative: {
-          title: firstAd.suggestion.title,
-          body: firstAd.suggestion.body,
-          cta: firstAd.suggestion.cta
-        },
-        click_url: firstAd.suggestion.tracking_url,
-        tracking_token: firstAd.tracking.token,
-        advertiser_id: campaign.advertiser_id,
-        payout: clearingPriceCents,
+        creative: firstAd.creative,
+        click_url: firstAd.click_url,
+        tracking_token: firstAd.tracking_token,
+        advertiser_id: firstAd._meta.advertiser_id,
+        payout: firstAd._meta.clearing_price_cents,
         relevance_score: firstAd._score.relevance,
-        // Hidden fields needed for impression tracking
         _meta: {
-          unit_id: firstAd.unit_id,
+          unit_id: firstAd._meta.unit_id,
           request_id: request_id,
           decision_id: decision_id,
-          campaign_id: campaign.id
+          campaign_id: firstAd._meta.campaign_id
         }
       };
     } else if (responseFormat === 'standard' && formattedUnits.length > 0) {
-      // Standard format: Up to 3 ads with metadata
+      // Standard format: Include useful metadata
+      const firstAd = formattedUnits[0];
       responseBody = {
-        ads: formattedUnits.map((ad, index)=>{
-          const { priceCents } = computeSlotClearingPrice(index);
-          const campaign = matchingAds[index].campaigns;
-          return {
-            creative: {
-              title: ad.suggestion.title,
-              body: ad.suggestion.body,
-              cta: ad.suggestion.cta
-            },
-            click_url: ad.suggestion.tracking_url,
-            tracking_token: ad.tracking.token,
-            advertiser_id: campaign.advertiser_id,
-            payout: priceCents,
-            disclosure: ad.disclosure,
-            relevance_score: ad._score.relevance
-          };
-        })
+        creative: firstAd.creative,
+        click_url: firstAd.click_url,
+        tracking_token: firstAd.tracking_token,
+        advertiser_id: firstAd._meta.advertiser_id,
+        payout: firstAd._meta.clearing_price_cents,
+        disclosure: firstAd.disclosure,
+        relevance_score: firstAd._score.relevance
       };
     } else {
       // Verbose format: Full response (backward compatible)
