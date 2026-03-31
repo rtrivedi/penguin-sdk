@@ -162,6 +162,7 @@ serve(async (req) => {
       targeting_languages: payload.targeting_languages || ['en'],
       targeting_platforms: payload.targeting_platforms || ['web', 'ios', 'android', 'desktop'],
       targeting_strategy: 'semantic',
+      ad_types: [isDynamic ? 'service' : 'link'],
       status: 'active',
 
       // Semantic targeting fields (used for embedding generation)
