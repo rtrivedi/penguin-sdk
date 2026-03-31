@@ -189,7 +189,6 @@ serve(async (req) => {
 
       // Static-specific
       promo_code: (!isDynamic && payload.promo_code) ? payload.promo_code.toUpperCase() : null,
-      landing_url: payload.landing_url || payload.website || null,
 
       quality_score: 0.5,
       metadata: {
