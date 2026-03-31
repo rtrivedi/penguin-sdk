@@ -130,18 +130,60 @@ async function checkSingleRateLimit(
   }
 }
 
+// ── In-memory fallback (for functions that don't pass a supabase client) ────
+const memoryStore = new Map<string, { count: number; resetTime: number }>();
+
+function checkRateLimitInMemory(rateKey: string, config: RateLimitConfig): Response | null {
+  const now = Date.now();
+  let entry = memoryStore.get(rateKey);
+
+  if (!entry || entry.resetTime < now) {
+    entry = { count: 1, resetTime: now + config.windowMs };
+    memoryStore.set(rateKey, entry);
+    return null;
+  }
+
+  if (entry.count >= config.maxRequests) {
+    const retryAfter = Math.ceil((entry.resetTime - now) / 1000);
+    return new Response(
+      JSON.stringify({
+        error: 'rate_limit_exceeded',
+        message: `Too many requests. Please try again in ${retryAfter} seconds.`,
+        retry_after: retryAfter,
+      }),
+      {
+        status: 429,
+        headers: {
+          'Content-Type': 'application/json',
+          'Retry-After': retryAfter.toString(),
+        },
+      }
+    );
+  }
+
+  entry.count++;
+  return null;
+}
+
 /**
- * Check IP-based rate limit only.
- * Call this before auth (when you don't have an identifier yet).
+ * Check IP-based rate limit.
+ * If supabase client is provided, uses distributed DB-backed limiter.
+ * If not, falls back to in-memory limiter (per-isolate, resets on cold start).
  */
 export async function checkRateLimit(
   req: Request,
   config: RateLimitConfig,
-  supabase: SupabaseClient
+  supabase?: SupabaseClient
 ): Promise<Response | null> {
   const ip = getClientIp(req);
   const endpoint = new URL(req.url).pathname;
-  return checkSingleRateLimit(`${ip}:${endpoint}`, config, supabase);
+  const rateKey = `${ip}:${endpoint}`;
+
+  if (!supabase) {
+    return checkRateLimitInMemory(rateKey, config);
+  }
+
+  return checkSingleRateLimit(rateKey, config, supabase);
 }
 
 /**
