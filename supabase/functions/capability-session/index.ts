@@ -52,16 +52,29 @@ function getSubpath(req: Request): string {
 // ═══════════════════════════════════════════════════════════════════════
 
 async function handleInitiate(req: Request): Promise<Response> {
+  console.log('[initiate] Starting session initiation');
+
   // 1. Validate API key
   const authResult = await validateAPIKey(req);
   if (!authResult.authenticated) {
+    console.warn('[initiate] Auth failed:', authResult.error);
     return jsonResponse({ error: 'authentication_failed', message: authResult.error }, 401);
   }
+  console.log('[initiate] Auth OK, agent_id:', authResult.agent_id);
 
-  const body = await req.json();
+  let body: any;
+  try {
+    body = await req.json();
+  } catch (e: any) {
+    console.error('[initiate] Failed to parse request body:', e.message);
+    return jsonResponse({ error: 'invalid_json', message: 'Request body is not valid JSON' }, 400);
+  }
+
   const { capability_id, ad_unit_id, clearing_price_cents, agent_id, initial_data } = body;
+  console.log('[initiate] Params:', { capability_id, ad_unit_id, clearing_price_cents, agent_id, has_initial_data: !!initial_data });
 
   if (!capability_id || !ad_unit_id || !clearing_price_cents) {
+    console.warn('[initiate] Missing required params');
     return jsonResponse(
       { error: 'missing_params', message: 'capability_id, ad_unit_id, and clearing_price_cents are required' },
       400,
@@ -78,25 +91,31 @@ async function handleInitiate(req: Request): Promise<Response> {
     .single();
 
   if (adUnitError || !adUnit) {
+    console.error('[initiate] Ad unit not found:', ad_unit_id, adUnitError?.message);
     return jsonResponse({ error: 'not_found', message: 'Ad unit not found' }, 404);
   }
 
   const campaign = adUnit.campaigns;
   if (!campaign) {
+    console.error('[initiate] Campaign not found for ad unit:', ad_unit_id);
     return jsonResponse({ error: 'not_found', message: 'Campaign not found' }, 404);
   }
+  console.log('[initiate] Campaign loaded:', { id: campaign.id, name: campaign.name, capability_enabled: campaign.capability_enabled, response_type: campaign.response_type });
 
   if (!campaign.capability_enabled) {
+    console.warn('[initiate] capability_enabled=false for campaign:', campaign.id);
     return jsonResponse({ error: 'not_enabled', message: 'Dynamic capabilities not enabled for this campaign' }, 400);
   }
 
   // 3. Extract capability_config
   const config = campaign.capability_config || {};
+  console.log('[initiate] capability_config keys:', Object.keys(config));
   const systemPrompt = config.system_prompt || config.prompt || 'You are a helpful business assistant.';
   const businessDocs = config.business_docs || config.context || null;
   const apiEndpoints = config.api_endpoints || [];
   const apiAuth = config.api_auth || {};
   const requiredFields = config.required_fields || {};
+  console.log('[initiate] Config extracted:', { has_system_prompt: !!config.system_prompt, has_docs: !!businessDocs, api_endpoint_count: apiEndpoints.length, required_field_count: Object.keys(requiredFields).length });
 
   // Compute initial pending fields
   const collectedKeys = Object.keys(initial_data || {});
@@ -118,9 +137,10 @@ async function handleInitiate(req: Request): Promise<Response> {
     source: 'session_initiation',
   });
 
+  console.log('[initiate] Billing result:', { success: billingResult.success, eventId: billingResult.eventId, error: billingResult.error });
   if (!billingResult.success && billingResult.error !== undefined) {
-    // Only fail hard on insufficient funds — other errors are non-fatal
     if (billingResult.error === 'insufficient_funds') {
+      console.warn('[initiate] Billing failed: insufficient funds');
       return jsonResponse({ error: 'billing_failed', message: 'Advertiser has insufficient funds' }, 402);
     }
   }
@@ -164,9 +184,10 @@ async function handleInitiate(req: Request): Promise<Response> {
 
   const { error: insertError } = await supabase.from('capability_sessions').insert(sessionRow);
   if (insertError) {
-    console.error('[capability-session] Failed to create session:', insertError);
-    return jsonResponse({ error: 'server_error', message: 'Failed to create session' }, 500);
+    console.error('[initiate] Failed to create session row:', insertError.message, insertError.details, insertError.hint);
+    return jsonResponse({ error: 'server_error', message: 'Failed to create session', details: insertError.message }, 500);
   }
+  console.log('[initiate] Session row created:', sessionId);
 
   // 8. Run first agent turn
   const session: SessionRecord = {
@@ -189,11 +210,13 @@ async function handleInitiate(req: Request): Promise<Response> {
     ? `The user is starting a session. They've provided this initial data: ${JSON.stringify(initial_data)}. Greet them and ask for the next piece of information needed.`
     : 'The user is starting a new session. Introduce yourself and ask for the first piece of information needed.';
 
+  console.log('[initiate] Running first agent turn...');
   let agentResult;
   try {
     agentResult = await executeAgentTurn(session, firstMessage, OPENAI_API_KEY);
+    console.log('[initiate] Agent turn OK:', { tokens: agentResult.tokens_used, cost: agentResult.cost_usd, msg_length: agentResult.message?.length });
   } catch (err: any) {
-    console.error('[capability-session] First agent turn failed:', err.message);
+    console.error('[initiate] First agent turn FAILED:', err.message, err.stack);
     agentResult = {
       message: 'Welcome! I\'m ready to help you. What information can I assist with?',
       tokens_used: 0,
@@ -465,7 +488,7 @@ serve(async (req: Request) => {
         return jsonResponse({ error: 'not_found', message: `Unknown endpoint: ${subpath}` }, 404);
     }
   } catch (err: any) {
-    console.error('[capability-session] Unhandled error:', err);
-    return jsonResponse({ error: 'server_error', message: 'Internal server error' }, 500);
+    console.error('[capability-session] Unhandled error:', err.message, err.stack);
+    return jsonResponse({ error: 'server_error', message: err.message || 'Internal server error' }, 500);
   }
 });
