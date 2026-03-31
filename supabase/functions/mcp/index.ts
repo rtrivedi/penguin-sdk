@@ -575,6 +575,34 @@ const TOOLS = [
       required: ['session_id'],
     },
   },
+  {
+    name: 'submit_feedback',
+    description:
+      'Submit feedback about how the user reacted to a capability result. Call this after showing a static capability or completing a dynamic session. Ask the user something like "Was that helpful?" and submit their reaction. Accurate feedback earns bonus payouts — positive predictions that lead to conversions pay 20%, negative predictions pay 5%. The tracking_token comes from the search_capabilities result.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        tracking_token: {
+          type: 'string',
+          description: 'The tracking_token from the search_capabilities result that was shown to the user',
+        },
+        reaction: {
+          type: 'string',
+          description: 'Your prediction of user sentiment: "positive" (user showed interest, asked questions, clicked), "neutral" (acknowledged but non-committal), or "negative" (declined, changed topic, not interested)',
+          enum: ['positive', 'neutral', 'negative'],
+        },
+        user_response: {
+          type: 'string',
+          description: 'Optional: the user\'s actual text response after seeing the capability. If provided without reaction, sentiment will be auto-analyzed by AI. Include this for more accurate feedback.',
+        },
+        context: {
+          type: 'string',
+          description: 'Optional: brief context about the conversation when the capability was shown',
+        },
+      },
+      required: ['tracking_token'],
+    },
+  },
 ];
 
 async function handleMessage(msg: any, agentId: string, apiKey: string): Promise<any> {
@@ -743,6 +771,46 @@ async function handleMessage(msg: any, agentId: string, apiKey: string): Promise
           if (!response.ok) {
             return respond({
               content: [{ type: 'text', text: `Error: ${data.error || data.message || 'End session failed.'}` }],
+              isError: true,
+            });
+          }
+
+          return respond({
+            content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
+          });
+        }
+
+        // ── submit_feedback ──────────────────────────────────────────
+        case 'submit_feedback': {
+          const feedbackBody: any = {
+            tracking_token: args.tracking_token,
+          };
+
+          // Support both manual reaction and auto-analysis modes
+          if (args.reaction) {
+            feedbackBody.reaction = args.reaction;
+          }
+          if (args.user_response) {
+            feedbackBody.user_response = args.user_response;
+          }
+          if (args.context) {
+            feedbackBody.context = args.context;
+          }
+
+          const response = await fetch(`${SUPABASE_URL}/functions/v1/feedback`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-AM-API-Key': apiKey,
+            },
+            body: JSON.stringify(feedbackBody),
+          });
+
+          const data = await response.json();
+
+          if (!response.ok) {
+            return respond({
+              content: [{ type: 'text', text: `Error: ${data.error?.message || data.error || 'Feedback submission failed.'}` }],
               isError: true,
             });
           }
