@@ -28,7 +28,7 @@ serve(async (req)=>{
     });
   }
   // Rate limiting: 60 requests per minute per IP
-  const rateLimitResponse = checkRateLimit(req, RateLimits.STATS);
+  const rateLimitResponse = await checkRateLimit(req, RateLimits.STATS);
   if (rateLimitResponse) {
     return rateLimitResponse;
   }

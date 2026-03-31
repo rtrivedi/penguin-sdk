@@ -22,7 +22,7 @@ serve(async (req)=>{
       headers: corsHeaders
     });
   }
-  const rateLimitResponse = checkRateLimit(req, RateLimits.PASSWORD_RESET);
+  const rateLimitResponse = await checkRateLimit(req, RateLimits.PASSWORD_RESET);
   if (rateLimitResponse) {
     return rateLimitResponse;
   }
