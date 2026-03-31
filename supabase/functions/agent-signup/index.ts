@@ -22,7 +22,7 @@ serve(async (req)=>{
     });
   }
   // Rate limiting: 5 signups per minute per IP
-  const rateLimitResponse = checkRateLimit(req, RateLimits.SIGNUP);
+  const rateLimitResponse = await checkRateLimit(req, RateLimits.SIGNUP);
   if (rateLimitResponse) {
     return rateLimitResponse;
   }
