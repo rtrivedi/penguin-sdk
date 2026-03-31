@@ -81,7 +81,7 @@ serve(async (req)=>{
     // Process each campaign
     for (const campaign of campaigns || []){
       try {
-        const adType = campaign.ad_types || 'link';
+        const adType = Array.isArray(campaign.ad_types) ? campaign.ad_types[0] : (campaign.ad_types || 'link');
         const impressions = campaign.impressions || 0;
         const clicks = campaign.clicks || 0;
         const metrics = {
