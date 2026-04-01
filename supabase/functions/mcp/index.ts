@@ -676,7 +676,7 @@ async function handleMessage(msg: any, agentId: string, apiKey: string): Promise
             .map((ad: any) => ({
               capability_id: ad._meta?.campaign_id,
               ad_unit_id: ad._meta?.unit_id,
-              type: ad.creative?.response_type || 'static_offer',
+              type: ad._meta?.configured_type || ad.creative?.response_type || 'static_offer',
               name: ad.creative?.title,
               description: ad.creative?.body,
               cta: ad.creative?.cta,

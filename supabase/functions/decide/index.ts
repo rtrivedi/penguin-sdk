@@ -1299,6 +1299,7 @@ serve(async (req)=>{
             unit_type: ad.unit_type,
             campaign_id: campaign.id,
             advertiser_id: campaign.advertiser_id,
+            configured_type: campaign.response_type || 'static_offer',
             action_url: ad.action_url,
             impression_url: `${supabaseUrl}/functions/v1/event`,
             clearing_price_cents: slotClearingPriceCents,
