@@ -43,10 +43,27 @@ const corsHeaders = {
       }
     }
   } else if (adType === 'service') {
-    // Service ads: Success rate
-    const successRate = metrics.success_rate || 0;
-    // +0.1 for every 10% above 50%
-    score += (successRate - 0.5) * 1;
+    // Dynamic capabilities: score based on session engagement
+    const sessionsInitiated = metrics.sessions_initiated || 0;
+    const sessionsCompleted = metrics.sessions_completed || 0;
+
+    if (sessionsInitiated >= 3) {
+      // Session initiation rate: impressions → sessions (user found it worth starting)
+      const impressions = metrics.impressions || 0;
+      if (impressions >= 5) {
+        const initiationRate = sessionsInitiated / impressions;
+        // Baseline: 20% of impressions lead to session starts
+        score += (initiationRate - 0.20) * 2;
+        // 10% → -0.20, 20% → 0.00, 40% → +0.40
+      }
+
+      // Completion rate: sessions started → sessions completed (user found it valuable enough to finish)
+      const completionRate = sessionsCompleted / sessionsInitiated;
+      // Baseline: 30% completion (many users explore then leave)
+      score += (completionRate - 0.30) * 1.5;
+      // 10% → -0.30, 30% → 0.00, 60% → +0.45, 90% → +0.90
+    }
+    // Below 3 sessions: stay at 0.5 (not enough data)
   }
   // Rating component — requires ≥5 unique raters to activate.
   // Applied to ALL ad types (link, recommendation, service).
@@ -106,11 +123,16 @@ serve(async (req)=>{
             }
           }
         } else if (adType === 'service') {
-          // Get success rate
-          const { data: transactions } = await supabase.from('service_transactions').select('success').eq('campaign_id', campaign.id).not('completed_at', 'is', null);
-          const totalTransactions = transactions?.length || 0;
-          const successfulTransactions = transactions?.filter((t)=>t.success === true).length || 0;
-          metrics.success_rate = totalTransactions > 0 ? successfulTransactions / totalTransactions : 0;
+          // Get session engagement metrics from capability_sessions
+          const { data: sessions } = await supabase
+            .from('capability_sessions')
+            .select('status')
+            .eq('capability_id', campaign.id);
+
+          const totalSessions = sessions?.length || 0;
+          const completedSessions = sessions?.filter((s)=> s.status === 'completed').length || 0;
+          metrics.sessions_initiated = totalSessions;
+          metrics.sessions_completed = completedSessions;
         }
         // Fetch business ratings for this campaign (last 30 days)
         const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
