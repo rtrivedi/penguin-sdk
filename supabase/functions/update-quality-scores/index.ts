@@ -38,8 +38,8 @@ const corsHeaders = {
       // 25% CTR → +0.30, 15% → +0.00, 5% → -0.30
       // Position component — reward campaigns that win top positions
       if (metrics.position1Rate !== undefined) {
-        score += (metrics.position1Rate - 0.33) * 0.5;
-      // 80% pos-1 rate → +0.235, 33% → +0.00
+        score += (metrics.position1Rate - 0.33) * 0.2;
+      // 80% pos-1 rate → +0.094, 33% → +0.00, requires 3+ auction candidates
       }
     }
   } else if (adType === 'service') {
@@ -94,11 +94,15 @@ serve(async (req)=>{
           const { data: adUnits } = await supabase.from('ad_units').select('id').eq('campaign_id', campaign.id).eq('status', 'active');
           if (adUnits && adUnits.length > 0) {
             const adUnitIds = adUnits.map((u)=>u.id);
-            const { data: auctionResults } = await supabase.from('auction_results').select('position').in('winner_unit_id', adUnitIds);
+            const { data: auctionResults } = await supabase.from('auction_results').select('position, total_candidates').in('winner_unit_id', adUnitIds);
             if (auctionResults && auctionResults.length > 0) {
-              const totalWins = auctionResults.length;
-              const pos1Wins = auctionResults.filter((r)=>r.position === 1).length;
-              metrics.position1Rate = pos1Wins / totalWins;
+              // Only count auctions with 3+ candidates (position boost meaningless without competition)
+              const competitiveAuctions = auctionResults.filter((r)=> (r.total_candidates || 0) >= 3);
+              if (competitiveAuctions.length > 0) {
+                const totalWins = competitiveAuctions.length;
+                const pos1Wins = competitiveAuctions.filter((r)=>r.position === 1).length;
+                metrics.position1Rate = pos1Wins / totalWins;
+              }
             }
           }
         } else if (adType === 'service') {
