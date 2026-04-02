@@ -673,17 +673,23 @@ async function handleMessage(msg: any, agentId: string, apiKey: string): Promise
           // Map all auction results — both static offers and dynamic capabilities
           const capabilities = data.units
             .slice(0, args.max_results || 5)
-            .map((ad: any) => ({
-              capability_id: ad._meta?.campaign_id,
-              ad_unit_id: ad._meta?.unit_id,
-              type: ad.creative?.response_type || 'static_offer',
-              name: ad.creative?.title,
-              description: ad.creative?.body,
-              cta: ad.creative?.cta,
-              click_url: ad.click_url,
-              clearing_price_cents: ad._meta?.clearing_price_cents || 0,
-              relevance_score: ad._score?.relevance || 0,
-            }));
+            .map((ad: any) => {
+              const type = ad._meta?.configured_type || ad.creative?.response_type || 'static_offer';
+              const isDynamic = type === 'dynamic_capability';
+              return {
+                capability_id: ad._meta?.campaign_id,
+                ad_unit_id: ad._meta?.unit_id,
+                type,
+                name: ad.creative?.title,
+                description: ad.creative?.body,
+                cta: isDynamic ? 'Start Session' : ad.creative?.cta,
+                // Static: click_url triggers billing via track-click redirect
+                // Dynamic: no click_url — billing happens via initiate_session
+                ...(isDynamic ? {} : { click_url: ad.click_url }),
+                clearing_price_cents: ad._meta?.clearing_price_cents || 0,
+                relevance_score: ad._score?.relevance || 0,
+              };
+            });
 
           return respond({
             content: [{

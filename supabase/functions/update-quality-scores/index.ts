@@ -38,15 +38,32 @@ const corsHeaders = {
       // 25% CTR → +0.30, 15% → +0.00, 5% → -0.30
       // Position component — reward campaigns that win top positions
       if (metrics.position1Rate !== undefined) {
-        score += (metrics.position1Rate - 0.33) * 0.5;
-      // 80% pos-1 rate → +0.235, 33% → +0.00
+        score += (metrics.position1Rate - 0.33) * 0.2;
+      // 80% pos-1 rate → +0.094, 33% → +0.00, requires 3+ auction candidates
       }
     }
   } else if (adType === 'service') {
-    // Service ads: Success rate
-    const successRate = metrics.success_rate || 0;
-    // +0.1 for every 10% above 50%
-    score += (successRate - 0.5) * 1;
+    // Dynamic capabilities: score based on session engagement
+    const sessionsInitiated = metrics.sessions_initiated || 0;
+    const sessionsCompleted = metrics.sessions_completed || 0;
+
+    if (sessionsInitiated >= 3) {
+      // Session initiation rate: impressions → sessions (user found it worth starting)
+      const impressions = metrics.impressions || 0;
+      if (impressions >= 5) {
+        const initiationRate = sessionsInitiated / impressions;
+        // Baseline: 20% of impressions lead to session starts
+        score += (initiationRate - 0.20) * 2;
+        // 10% → -0.20, 20% → 0.00, 40% → +0.40
+      }
+
+      // Completion rate: sessions started → sessions completed (user found it valuable enough to finish)
+      const completionRate = sessionsCompleted / sessionsInitiated;
+      // Baseline: 30% completion (many users explore then leave)
+      score += (completionRate - 0.30) * 1.5;
+      // 10% → -0.30, 30% → 0.00, 60% → +0.45, 90% → +0.90
+    }
+    // Below 3 sessions: stay at 0.5 (not enough data)
   }
   // Rating component — requires ≥5 unique raters to activate.
   // Applied to ALL ad types (link, recommendation, service).
@@ -94,19 +111,28 @@ serve(async (req)=>{
           const { data: adUnits } = await supabase.from('ad_units').select('id').eq('campaign_id', campaign.id).eq('status', 'active');
           if (adUnits && adUnits.length > 0) {
             const adUnitIds = adUnits.map((u)=>u.id);
-            const { data: auctionResults } = await supabase.from('auction_results').select('position').in('winner_unit_id', adUnitIds);
+            const { data: auctionResults } = await supabase.from('auction_results').select('position, total_candidates').in('winner_unit_id', adUnitIds);
             if (auctionResults && auctionResults.length > 0) {
-              const totalWins = auctionResults.length;
-              const pos1Wins = auctionResults.filter((r)=>r.position === 1).length;
-              metrics.position1Rate = pos1Wins / totalWins;
+              // Only count auctions with 3+ candidates (position boost meaningless without competition)
+              const competitiveAuctions = auctionResults.filter((r)=> (r.total_candidates || 0) >= 3);
+              if (competitiveAuctions.length > 0) {
+                const totalWins = competitiveAuctions.length;
+                const pos1Wins = competitiveAuctions.filter((r)=>r.position === 1).length;
+                metrics.position1Rate = pos1Wins / totalWins;
+              }
             }
           }
         } else if (adType === 'service') {
-          // Get success rate
-          const { data: transactions } = await supabase.from('service_transactions').select('success').eq('campaign_id', campaign.id).not('completed_at', 'is', null);
-          const totalTransactions = transactions?.length || 0;
-          const successfulTransactions = transactions?.filter((t)=>t.success === true).length || 0;
-          metrics.success_rate = totalTransactions > 0 ? successfulTransactions / totalTransactions : 0;
+          // Get session engagement metrics from capability_sessions
+          const { data: sessions } = await supabase
+            .from('capability_sessions')
+            .select('status')
+            .eq('capability_id', campaign.id);
+
+          const totalSessions = sessions?.length || 0;
+          const completedSessions = sessions?.filter((s)=> s.status === 'completed').length || 0;
+          metrics.sessions_initiated = totalSessions;
+          metrics.sessions_completed = completedSessions;
         }
         // Fetch business ratings for this campaign (last 30 days)
         const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
