@@ -236,16 +236,17 @@ serve(async (req) => {
     };
 
     if (isDynamic) {
-      // Dynamic: title = capability name, body = upfront response (shown in auction results)
+      // Dynamic: body = what the business offers (problem_solved/offer_body), NOT the upfront_response
+      // upfront_response is stored in capability_config.fallback_message
       adUnitPayload.title = payload.name;
-      adUnitPayload.body = payload.upfront_response || payload.intent_description;
+      adUnitPayload.body = payload.problem_solved || payload.offer_body || payload.body || payload.intent_description;
       adUnitPayload.service_description = payload.intent_description;
       adUnitPayload.cta = 'Start Session';
       adUnitPayload.action_url = payload.website || null;
     } else {
       // Static: direct creative shown to the calling agent
       adUnitPayload.title = payload.offer_headline;
-      adUnitPayload.body = payload.offer_body || payload.upfront_response || '';
+      adUnitPayload.body = payload.offer_body || payload.body || '';
       adUnitPayload.cta = payload.cta;
       adUnitPayload.action_url = payload.landing_url;
     }
@@ -276,7 +277,9 @@ serve(async (req) => {
           trigger_contexts: payload.trigger_contexts || [],
           example_queries: payload.example_queries || [],
           title: isDynamic ? payload.name : payload.offer_headline,
-          body: payload.upfront_response || payload.offer_body || '',
+          body: isDynamic
+            ? (payload.problem_solved || payload.offer_body || payload.body || '')
+            : (payload.offer_body || payload.body || ''),
         });
 
         const embedding = await generateEmbedding(embeddingText, openaiKey);
