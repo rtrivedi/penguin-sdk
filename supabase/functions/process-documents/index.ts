@@ -15,7 +15,7 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3';
 import { chunkText, generateEmbeddings, storeDocumentChunks } from '../_shared/embeddings.ts';
 
 const STORAGE_BUCKET = 'knowledge-docs';
-const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
+const MAX_FILE_SIZE = 25 * 1024 * 1024; // 25MB
 const BUSINESS_DOCS_MAX_CHARS = 4000; // Threshold for static vs RAG
 
 const corsHeaders = {
@@ -276,18 +276,10 @@ serve(async (req) => {
       }
     }
 
-    // ── Generate embeddings ──────────────────────────────────────────
-    console.log(`[process-documents] Generating embeddings for ${allChunks.length} chunks...`);
-    const embeddings = await generateEmbeddings(allChunks, openaiKey);
-
-    // ── Store chunks in campaign_documents ────────────────────────────
-    const stored = await storeDocumentChunks(supabase, campaignId, allChunks, embeddings, {
-      files: allMetadata,
-    });
-
-    if (!stored) {
-      return jsonResponse({ error: 'Failed to store document chunks' }, 500);
-    }
+    // ── Skip chunking/embedding for now — store full text in business_docs ──
+    // The chunking + embedding pipeline (generateEmbeddings, storeDocumentChunks)
+    // is available but sidestepped. Full extracted text goes directly into the
+    // session agent's system prompt via capability_config.business_docs.
 
     // ── Update capability_config.business_docs ───────────────────────
     const { data: campaign } = await supabase
@@ -298,16 +290,17 @@ serve(async (req) => {
 
     const currentConfig = campaign?.capability_config || {};
 
-    // Small docs: full text in business_docs. Large docs: enable RAG.
-    const businessDocs = allExtractedText.length <= BUSINESS_DOCS_MAX_CHARS
-      ? allExtractedText.trim()
-      : allExtractedText.substring(0, BUSINESS_DOCS_MAX_CHARS).trim() + '\n\n[Additional documentation available — relevant sections will be retrieved automatically]';
+    // Append new doc text to any existing business_docs
+    const existingDocs = currentConfig.business_docs || '';
+    const businessDocs = existingDocs
+      ? existingDocs + '\n\n---\n\n' + allExtractedText.trim()
+      : allExtractedText.trim();
 
     // Update knowledge_sources status to 'processed'
     const updatedSources = (currentConfig.knowledge_sources || []).map((ks: any) => {
       const matchingDoc = processedDocuments.find((d) => d.name === ks.name);
       if (matchingDoc && !matchingDoc.error) {
-        return { ...ks, status: 'processed', chunks: matchingDoc.chunks_created };
+        return { ...ks, status: 'processed', text_length: matchingDoc.text_length };
       }
       return ks;
     });
@@ -319,29 +312,24 @@ serve(async (req) => {
           ...currentConfig,
           business_docs: businessDocs,
           documents_processed: true,
-          total_chunks: allChunks.length,
           knowledge_sources: updatedSources,
           last_processed: new Date().toISOString(),
-          rag_enabled: allExtractedText.length > BUSINESS_DOCS_MAX_CHARS,
         },
       })
       .eq('id', campaignId);
 
     console.log('[process-documents] Done:', {
       campaign_id: campaignId,
-      chunks: allChunks.length,
       text_length: allExtractedText.length,
-      rag_enabled: allExtractedText.length > BUSINESS_DOCS_MAX_CHARS,
+      docs_length: businessDocs.length,
     });
 
     return jsonResponse({
       success: true,
       campaign_id: campaignId,
       processed_documents: processedDocuments,
-      total_chunks: allChunks.length,
-      embeddings_generated: embeddings.filter((e) => e !== null).length,
-      rag_enabled: allExtractedText.length > BUSINESS_DOCS_MAX_CHARS,
-      message: 'Documents processed and ready for RAG',
+      business_docs_length: businessDocs.length,
+      message: 'Documents processed and added to agent context',
     });
 
   } catch (error: any) {
