@@ -192,8 +192,10 @@ async function handleInitiate(req: Request): Promise<Response> {
   // 8. Run first agent turn
   const session: SessionRecord = {
     session_id: sessionId,
+    capability_id,
     system_prompt: systemPrompt,
     business_docs: businessDocs,
+    rag_enabled: config.rag_enabled || false,
     api_endpoints: apiEndpoints,
     api_auth: apiAuth,
     conversation_history: [],
@@ -213,7 +215,7 @@ async function handleInitiate(req: Request): Promise<Response> {
   console.log('[initiate] Running first agent turn...');
   let agentResult;
   try {
-    agentResult = await executeAgentTurn(session, firstMessage, OPENAI_API_KEY);
+    agentResult = await executeAgentTurn(session, firstMessage, OPENAI_API_KEY, supabase);
     console.log('[initiate] Agent turn OK:', { tokens: agentResult.tokens_used, cost: agentResult.cost_usd, msg_length: agentResult.message?.length });
   } catch (err: any) {
     console.error('[initiate] First agent turn FAILED:', err.message, err.stack);
@@ -315,11 +317,20 @@ async function handleMessage(req: Request): Promise<Response> {
   const requiredKeys = Object.keys(sessionRow.required_fields || {});
   let currentPending = requiredKeys.filter((k) => !(k in mergedData));
 
-  // 6. Run agent turn
+  // 6. Check if RAG is enabled for this campaign
+  const { data: campaignData } = await supabase
+    .from('campaigns')
+    .select('capability_config')
+    .eq('id', sessionRow.capability_id)
+    .single();
+  const ragEnabled = campaignData?.capability_config?.rag_enabled || false;
+
   const session: SessionRecord = {
     session_id: sessionRow.session_id,
+    capability_id: sessionRow.capability_id,
     system_prompt: sessionRow.system_prompt,
     business_docs: sessionRow.business_docs,
+    rag_enabled: ragEnabled,
     api_endpoints: sessionRow.api_endpoints || [],
     api_auth: sessionRow.api_auth || {},
     conversation_history: sessionRow.conversation_history || [],
@@ -333,7 +344,7 @@ async function handleMessage(req: Request): Promise<Response> {
 
   let agentResult;
   try {
-    agentResult = await executeAgentTurn(session, message, OPENAI_API_KEY);
+    agentResult = await executeAgentTurn(session, message, OPENAI_API_KEY, supabase);
   } catch (err: any) {
     console.error('[capability-session] Agent turn failed:', err.message);
     return jsonResponse({ error: 'agent_error', message: 'Failed to generate response' }, 500);
@@ -422,6 +433,7 @@ async function handleEnd(req: Request): Promise<Response> {
   // 3. Generate summary
   const session: SessionRecord = {
     session_id: sessionRow.session_id,
+    capability_id: sessionRow.capability_id,
     system_prompt: sessionRow.system_prompt,
     business_docs: sessionRow.business_docs,
     api_endpoints: sessionRow.api_endpoints || [],
