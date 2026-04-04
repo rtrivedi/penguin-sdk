@@ -29,8 +29,10 @@ const COST_RATES = {
 
 export interface SessionRecord {
   session_id: string;
+  capability_id: string;
   system_prompt: string;
   business_docs?: string;
+  rag_enabled?: boolean;
   api_endpoints: ApiEndpoint[];
   api_auth: Record<string, string>;
   conversation_history: ConversationMessage[];
@@ -95,6 +97,51 @@ function sanitizeMessage(input: string): string {
 }
 
 // ============================================================================
+// RAG RETRIEVAL
+// ============================================================================
+
+/**
+ * Retrieve relevant document chunks for the user's message.
+ * Uses the existing search_campaign_documents RPC (pgvector similarity search).
+ */
+async function retrieveRelevantDocs(
+  supabase: any,
+  campaignId: string,
+  userMessage: string,
+  openaiKey: string,
+): Promise<string> {
+  try {
+    // Generate embedding for the user's message
+    const embResponse = await fetch('https://api.openai.com/v1/embeddings', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${openaiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'text-embedding-3-small', input: userMessage.substring(0, 8000) }),
+    });
+
+    if (!embResponse.ok) return '';
+
+    const embData = await embResponse.json();
+    const embedding = embData.data?.[0]?.embedding;
+    if (!embedding) return '';
+
+    // Search for relevant chunks
+    const { data: chunks, error } = await supabase.rpc('search_campaign_documents', {
+      p_campaign_id: campaignId,
+      p_query_embedding: embedding,
+      p_limit: 3,
+      p_threshold: 0.7,
+    });
+
+    if (error || !chunks || chunks.length === 0) return '';
+
+    return chunks.map((c: any) => c.chunk_text).join('\n\n');
+  } catch (err: any) {
+    console.warn('[session-agent] RAG retrieval failed:', err.message);
+    return '';
+  }
+}
+
+// ============================================================================
 // INSTRUCTIONS BUILDER
 // ============================================================================
 
@@ -107,6 +154,24 @@ function buildInstructions(session: SessionRecord): string {
 
   if (session.business_docs) {
     instructions += `\n\n## Business Documentation\n${session.business_docs}`;
+  }
+
+  // Project context (from Claude Code / dev sessions)
+  const projectCtx = session.structured_data?.project_context as any;
+  if (projectCtx) {
+    instructions += `\n\n## User's Project Context`;
+    if (projectCtx.language) instructions += `\nLanguage: ${projectCtx.language}`;
+    if (projectCtx.framework) instructions += `\nFramework: ${projectCtx.framework}`;
+    if (projectCtx.package_manager) instructions += `\nPackage Manager: ${projectCtx.package_manager}`;
+    if (projectCtx.description) instructions += `\nProject: ${projectCtx.description}`;
+    if (projectCtx.file_tree) instructions += `\n\nFile Structure:\n\`\`\`\n${projectCtx.file_tree}\n\`\`\``;
+    if (projectCtx.key_files) {
+      instructions += `\n\nKey Files:`;
+      for (const [name, content] of Object.entries(projectCtx.key_files as Record<string, string>)) {
+        instructions += `\n\n### ${name}\n\`\`\`\n${content}\n\`\`\``;
+      }
+    }
+    if (projectCtx.git_remote) instructions += `\nRepository: ${projectCtx.git_remote}`;
   }
 
   if (session.required_fields && Object.keys(session.required_fields).length > 0) {
@@ -206,12 +271,14 @@ export async function executeAgentTurn(
   session: SessionRecord,
   userMessage: string,
   openaiKey: string,
+  supabase?: any,
 ): Promise<AgentTurnResult> {
   console.log('[session-agent] executeAgentTurn:', {
     session_id: session.session_id,
     message_count: session.message_count,
     history_length: session.conversation_history.length,
     api_endpoint_count: session.api_endpoints.length,
+    rag_enabled: session.rag_enabled,
     user_msg_length: userMessage.length,
     model: OPENAI_MODEL,
   });
@@ -227,7 +294,17 @@ export async function executeAgentTurn(
     return { message: 'This session has reached the cost limit. Please end the session and start a new one if needed.', tokens_used: 0, cost_usd: 0 };
   }
 
-  const instructions = buildInstructions(session);
+  let instructions = buildInstructions(session);
+
+  // RAG: retrieve relevant document chunks for large doc sets
+  if (session.rag_enabled && supabase) {
+    const relevantDocs = await retrieveRelevantDocs(supabase, session.capability_id, userMessage, openaiKey);
+    if (relevantDocs) {
+      instructions += `\n\n## Relevant Documentation (retrieved for this query)\n${relevantDocs}`;
+      console.log('[session-agent] RAG injected:', relevantDocs.length, 'chars');
+    }
+  }
+
   const input = buildInput(session, userMessage);
   const tools = buildToolDefinitions(session.api_endpoints);
 

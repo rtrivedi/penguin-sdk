@@ -192,8 +192,10 @@ async function handleInitiate(req: Request): Promise<Response> {
   // 8. Run first agent turn
   const session: SessionRecord = {
     session_id: sessionId,
+    capability_id,
     system_prompt: systemPrompt,
     business_docs: businessDocs,
+    rag_enabled: config.rag_enabled || false,
     api_endpoints: apiEndpoints,
     api_auth: apiAuth,
     conversation_history: [],
@@ -213,7 +215,7 @@ async function handleInitiate(req: Request): Promise<Response> {
   console.log('[initiate] Running first agent turn...');
   let agentResult;
   try {
-    agentResult = await executeAgentTurn(session, firstMessage, OPENAI_API_KEY);
+    agentResult = await executeAgentTurn(session, firstMessage, OPENAI_API_KEY, supabase);
     console.log('[initiate] Agent turn OK:', { tokens: agentResult.tokens_used, cost: agentResult.cost_usd, msg_length: agentResult.message?.length });
   } catch (err: any) {
     console.error('[initiate] First agent turn FAILED:', err.message, err.stack);
@@ -315,11 +317,20 @@ async function handleMessage(req: Request): Promise<Response> {
   const requiredKeys = Object.keys(sessionRow.required_fields || {});
   let currentPending = requiredKeys.filter((k) => !(k in mergedData));
 
-  // 6. Run agent turn
+  // 6. Check if RAG is enabled for this campaign
+  const { data: campaignData } = await supabase
+    .from('campaigns')
+    .select('capability_config')
+    .eq('id', sessionRow.capability_id)
+    .single();
+  const ragEnabled = campaignData?.capability_config?.rag_enabled || false;
+
   const session: SessionRecord = {
     session_id: sessionRow.session_id,
+    capability_id: sessionRow.capability_id,
     system_prompt: sessionRow.system_prompt,
     business_docs: sessionRow.business_docs,
+    rag_enabled: ragEnabled,
     api_endpoints: sessionRow.api_endpoints || [],
     api_auth: sessionRow.api_auth || {},
     conversation_history: sessionRow.conversation_history || [],
@@ -333,7 +344,7 @@ async function handleMessage(req: Request): Promise<Response> {
 
   let agentResult;
   try {
-    agentResult = await executeAgentTurn(session, message, OPENAI_API_KEY);
+    agentResult = await executeAgentTurn(session, message, OPENAI_API_KEY, supabase);
   } catch (err: any) {
     console.error('[capability-session] Agent turn failed:', err.message);
     return jsonResponse({ error: 'agent_error', message: 'Failed to generate response' }, 500);
@@ -422,6 +433,7 @@ async function handleEnd(req: Request): Promise<Response> {
   // 3. Generate summary
   const session: SessionRecord = {
     session_id: sessionRow.session_id,
+    capability_id: sessionRow.capability_id,
     system_prompt: sessionRow.system_prompt,
     business_docs: sessionRow.business_docs,
     api_endpoints: sessionRow.api_endpoints || [],
@@ -462,6 +474,87 @@ async function handleEnd(req: Request): Promise<Response> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
+// POST /connect-github
+// ═══════════════════════════════════════════════════════════════════════
+
+async function handleConnectGithub(req: Request): Promise<Response> {
+  const authResult = await validateAPIKey(req);
+  if (!authResult.authenticated) {
+    return jsonResponse({ error: 'authentication_failed', message: authResult.error }, 401);
+  }
+
+  const body = await req.json();
+  const { session_id, repo } = body;
+
+  if (!session_id || !repo) {
+    return jsonResponse({ error: 'missing_params', message: 'session_id and repo are required' }, 400);
+  }
+
+  const supabase = getSupabase();
+
+  // Verify session ownership
+  const { data: sessionRow, error: sessionError } = await supabase
+    .from('capability_sessions')
+    .select('session_id, agent_id, status')
+    .eq('session_id', session_id)
+    .eq('status', 'active')
+    .single();
+
+  if (sessionError || !sessionRow) {
+    return jsonResponse({ error: 'session_not_found', message: 'Session not found or not active' }, 404);
+  }
+
+  if (sessionRow.agent_id !== authResult.agent_id) {
+    return jsonResponse({ error: 'forbidden', message: 'You do not own this session' }, 403);
+  }
+
+  // Check if developer already has a GitHub token
+  const { data: developer } = await supabase
+    .from('developers')
+    .select('github_token')
+    .eq('agent_id', authResult.agent_id)
+    .single();
+
+  if (developer?.github_token) {
+    // Token exists — store repo on session and confirm
+    await supabase
+      .from('capability_sessions')
+      .update({ github_repo: repo, updated_at: new Date().toISOString() })
+      .eq('session_id', session_id);
+
+    return jsonResponse({
+      connected: true,
+      repo,
+      message: `GitHub connected. The business agent now has read access to ${repo}.`,
+    });
+  }
+
+  // No token — need OAuth. Build auth URL.
+  const githubClientId = Deno.env.get('GITHUB_CLIENT_ID');
+  if (!githubClientId) {
+    return jsonResponse({
+      error: 'github_not_configured',
+      message: 'GitHub integration is not configured on this server. Please contact support.',
+    }, 501);
+  }
+
+  const state = `${session_id}:${repo}`;
+  const authUrl = `https://github.com/login/oauth/authorize?client_id=${githubClientId}&scope=repo&state=${encodeURIComponent(state)}`;
+
+  // Store pending repo on session
+  await supabase
+    .from('capability_sessions')
+    .update({ github_repo: repo, updated_at: new Date().toISOString() })
+    .eq('session_id', session_id);
+
+  return jsonResponse({
+    auth_required: true,
+    auth_url: authUrl,
+    message: `GitHub authorization needed. Please visit this URL to grant read access to ${repo}.`,
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════════════
 // HTTP ROUTER
 // ═══════════════════════════════════════════════════════════════════════
 
@@ -484,6 +577,8 @@ serve(async (req: Request) => {
         return await handleMessage(req);
       case '/end':
         return await handleEnd(req);
+      case '/connect-github':
+        return await handleConnectGithub(req);
       default:
         return jsonResponse({ error: 'not_found', message: `Unknown endpoint: ${subpath}` }, 404);
     }
