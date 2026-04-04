@@ -23,6 +23,11 @@ const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type'
 };
+// ── Thresholds (set to 0 for immediate scoring, raise to reduce noise) ──
+const MIN_IMPRESSIONS_STATIC = 0;   // min impressions before CTR scoring activates
+const MIN_SESSIONS_DYNAMIC = 0;     // min sessions before engagement scoring activates
+const MIN_IMPRESSIONS_DYNAMIC = 0;  // min impressions before initiation rate scoring activates
+
 /**
  * Calculate new quality score based on performance metrics.
  * Uses agent-ad baselines (15% CTR) instead of display-ad baselines (2% CTR).
@@ -31,8 +36,8 @@ const corsHeaders = {
   if (adType === 'link' || adType === 'recommendation') {
     const impressions = metrics.impressions || 0;
     const clicks = metrics.clicks || 0;
-    // CTR component — only apply with 10+ impressions to avoid noise
-    if (impressions >= 10) {
+    // CTR component
+    if (impressions >= MIN_IMPRESSIONS_STATIC) {
       const ctr = clicks / impressions;
       score += (ctr - 0.15) * 3;
       // 25% CTR → +0.30, 15% → +0.00, 5% → -0.30
@@ -47,10 +52,10 @@ const corsHeaders = {
     const sessionsInitiated = metrics.sessions_initiated || 0;
     const sessionsCompleted = metrics.sessions_completed || 0;
 
-    if (sessionsInitiated >= 3) {
+    if (sessionsInitiated >= MIN_SESSIONS_DYNAMIC) {
       // Session initiation rate: impressions → sessions (user found it worth starting)
       const impressions = metrics.impressions || 0;
-      if (impressions >= 5) {
+      if (impressions >= MIN_IMPRESSIONS_DYNAMIC) {
         const initiationRate = sessionsInitiated / impressions;
         // Baseline: 20% of impressions lead to session starts
         score += (initiationRate - 0.20) * 2;
