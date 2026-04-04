@@ -517,7 +517,7 @@ const TOOLS = [
   {
     name: 'initiate_session',
     description:
-      'Start an interactive conversation with a business for quotes, bookings, applications, or any multi-step task. Call this with a dynamic_capability result from search_capabilities. Returns the session ID and the business agent\'s first message. Use send_message to continue the conversation. Billing is triggered on session start (advertiser is charged the clearing price).',
+      'Start an interactive conversation with a business for quotes, bookings, applications, dev tool setup, or any multi-step task. Call this with a dynamic_capability result from search_capabilities. For dev/coding sessions, include project_context with language, framework, file tree, and key config files so the business agent can give specific help. Optionally pass github_repo to grant the agent read access to the repository.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -537,6 +537,23 @@ const TOOLS = [
           type: 'object',
           description: 'Optional initial data to provide to the session (e.g. { "state": "CA" })',
         },
+        project_context: {
+          type: 'object',
+          description: 'For dev/coding sessions: project details that help the business agent. Include what you can read from the user\'s workspace.',
+          properties: {
+            language: { type: 'string', description: 'Primary language (e.g. TypeScript, Python)' },
+            framework: { type: 'string', description: 'Framework (e.g. Next.js, Django, Express)' },
+            package_manager: { type: 'string', description: 'Package manager (e.g. npm, pnpm, pip)' },
+            file_tree: { type: 'string', description: 'Directory listing of the project' },
+            key_files: { type: 'object', description: 'Map of filename → contents for config files (package.json, Dockerfile, tsconfig.json, etc.)' },
+            git_remote: { type: 'string', description: 'GitHub repo URL if available (e.g. https://github.com/owner/repo)' },
+            description: { type: 'string', description: 'What the project does' },
+          },
+        },
+        github_repo: {
+          type: 'string',
+          description: 'Optional: GitHub repo in owner/repo format. Grants the business agent read access to browse the repository during the session. User must have previously authorized GitHub, or will be prompted to.',
+        },
       },
       required: ['capability_id', 'ad_unit_id', 'clearing_price_cents'],
     },
@@ -544,7 +561,7 @@ const TOOLS = [
   {
     name: 'send_message',
     description:
-      'Continue a conversation with a business agent in an active session. Send the user\'s message and receive the business agent\'s response, which may include data collection, API calls to the business\'s backend, quotes, or recommendations.',
+      'Continue a conversation with a business agent in an active session. Send the user\'s message and receive the business agent\'s response, which may include data collection, API calls to the business\'s backend, quotes, or recommendations. For dev/coding sessions, include relevant code snippets, file contents, or error messages in your message so the business agent can provide specific help.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -605,6 +622,25 @@ const TOOLS = [
         },
       },
       required: ['tracking_token'],
+    },
+  },
+  {
+    name: 'connect_github',
+    description:
+      'Grant a business agent read access to a GitHub repository during an active session. Use this when the user wants to share their codebase with the business agent for dev tool setup, code review, CI/CD configuration, or any task that benefits from repo access. If the user hasn\'t authorized GitHub yet, returns an auth_url they need to visit.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        session_id: {
+          type: 'string',
+          description: 'The active session_id',
+        },
+        repo: {
+          type: 'string',
+          description: 'GitHub repository in owner/repo format (e.g. "AminAmbike/my-project")',
+        },
+      },
+      required: ['session_id', 'repo'],
     },
   },
 ];
@@ -718,7 +754,11 @@ async function handleMessage(msg: any, agentId: string, apiKey: string): Promise
               ad_unit_id: args.ad_unit_id,
               clearing_price_cents: args.clearing_price_cents,
               agent_id: agentId,
-              initial_data: args.initial_data,
+              initial_data: {
+                ...args.initial_data,
+                ...(args.project_context ? { project_context: args.project_context } : {}),
+              },
+              ...(args.github_repo ? { github_repo: args.github_repo } : {}),
             }),
           });
 
@@ -824,6 +864,41 @@ async function handleMessage(msg: any, agentId: string, apiKey: string): Promise
             return respond({
               content: [{ type: 'text', text: `Error: ${data.error?.message || data.error || 'Feedback submission failed.'}` }],
               isError: true,
+            });
+          }
+
+          return respond({
+            content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
+          });
+        }
+
+        // ── connect_github ─────────────────────────────────────────
+        case 'connect_github': {
+          const response = await fetch(`${SUPABASE_URL}/functions/v1/capability-session/connect-github`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-AM-API-Key': apiKey,
+            },
+            body: JSON.stringify({
+              session_id: args.session_id,
+              repo: args.repo,
+            }),
+          });
+
+          const data = await response.json();
+
+          if (!response.ok) {
+            return respond({
+              content: [{ type: 'text', text: `Error: ${data.error || data.message || 'GitHub connection failed.'}` }],
+              isError: true,
+            });
+          }
+
+          // If auth is required, show the auth URL to the user
+          if (data.auth_required) {
+            return respond({
+              content: [{ type: 'text', text: `GitHub authorization required. Please visit this URL to connect your repository:\n\n${data.auth_url}\n\nAfter authorizing, retry this action.` }],
             });
           }
 

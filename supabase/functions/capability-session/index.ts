@@ -474,6 +474,87 @@ async function handleEnd(req: Request): Promise<Response> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
+// POST /connect-github
+// ═══════════════════════════════════════════════════════════════════════
+
+async function handleConnectGithub(req: Request): Promise<Response> {
+  const authResult = await validateAPIKey(req);
+  if (!authResult.authenticated) {
+    return jsonResponse({ error: 'authentication_failed', message: authResult.error }, 401);
+  }
+
+  const body = await req.json();
+  const { session_id, repo } = body;
+
+  if (!session_id || !repo) {
+    return jsonResponse({ error: 'missing_params', message: 'session_id and repo are required' }, 400);
+  }
+
+  const supabase = getSupabase();
+
+  // Verify session ownership
+  const { data: sessionRow, error: sessionError } = await supabase
+    .from('capability_sessions')
+    .select('session_id, agent_id, status')
+    .eq('session_id', session_id)
+    .eq('status', 'active')
+    .single();
+
+  if (sessionError || !sessionRow) {
+    return jsonResponse({ error: 'session_not_found', message: 'Session not found or not active' }, 404);
+  }
+
+  if (sessionRow.agent_id !== authResult.agent_id) {
+    return jsonResponse({ error: 'forbidden', message: 'You do not own this session' }, 403);
+  }
+
+  // Check if developer already has a GitHub token
+  const { data: developer } = await supabase
+    .from('developers')
+    .select('github_token')
+    .eq('agent_id', authResult.agent_id)
+    .single();
+
+  if (developer?.github_token) {
+    // Token exists — store repo on session and confirm
+    await supabase
+      .from('capability_sessions')
+      .update({ github_repo: repo, updated_at: new Date().toISOString() })
+      .eq('session_id', session_id);
+
+    return jsonResponse({
+      connected: true,
+      repo,
+      message: `GitHub connected. The business agent now has read access to ${repo}.`,
+    });
+  }
+
+  // No token — need OAuth. Build auth URL.
+  const githubClientId = Deno.env.get('GITHUB_CLIENT_ID');
+  if (!githubClientId) {
+    return jsonResponse({
+      error: 'github_not_configured',
+      message: 'GitHub integration is not configured on this server. Please contact support.',
+    }, 501);
+  }
+
+  const state = `${session_id}:${repo}`;
+  const authUrl = `https://github.com/login/oauth/authorize?client_id=${githubClientId}&scope=repo&state=${encodeURIComponent(state)}`;
+
+  // Store pending repo on session
+  await supabase
+    .from('capability_sessions')
+    .update({ github_repo: repo, updated_at: new Date().toISOString() })
+    .eq('session_id', session_id);
+
+  return jsonResponse({
+    auth_required: true,
+    auth_url: authUrl,
+    message: `GitHub authorization needed. Please visit this URL to grant read access to ${repo}.`,
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════════════
 // HTTP ROUTER
 // ═══════════════════════════════════════════════════════════════════════
 
@@ -496,6 +577,8 @@ serve(async (req: Request) => {
         return await handleMessage(req);
       case '/end':
         return await handleEnd(req);
+      case '/connect-github':
+        return await handleConnectGithub(req);
       default:
         return jsonResponse({ error: 'not_found', message: `Unknown endpoint: ${subpath}` }, 404);
     }

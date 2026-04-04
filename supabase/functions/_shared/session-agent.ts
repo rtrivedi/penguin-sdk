@@ -156,6 +156,24 @@ function buildInstructions(session: SessionRecord): string {
     instructions += `\n\n## Business Documentation\n${session.business_docs}`;
   }
 
+  // Project context (from Claude Code / dev sessions)
+  const projectCtx = session.structured_data?.project_context as any;
+  if (projectCtx) {
+    instructions += `\n\n## User's Project Context`;
+    if (projectCtx.language) instructions += `\nLanguage: ${projectCtx.language}`;
+    if (projectCtx.framework) instructions += `\nFramework: ${projectCtx.framework}`;
+    if (projectCtx.package_manager) instructions += `\nPackage Manager: ${projectCtx.package_manager}`;
+    if (projectCtx.description) instructions += `\nProject: ${projectCtx.description}`;
+    if (projectCtx.file_tree) instructions += `\n\nFile Structure:\n\`\`\`\n${projectCtx.file_tree}\n\`\`\``;
+    if (projectCtx.key_files) {
+      instructions += `\n\nKey Files:`;
+      for (const [name, content] of Object.entries(projectCtx.key_files as Record<string, string>)) {
+        instructions += `\n\n### ${name}\n\`\`\`\n${content}\n\`\`\``;
+      }
+    }
+    if (projectCtx.git_remote) instructions += `\nRepository: ${projectCtx.git_remote}`;
+  }
+
   if (session.required_fields && Object.keys(session.required_fields).length > 0) {
     const pending = session.pending_fields || [];
     instructions += `\n\n## Data Collection Status`;
