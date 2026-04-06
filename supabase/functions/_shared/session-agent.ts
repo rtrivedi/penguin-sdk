@@ -182,7 +182,7 @@ function buildInstructions(session: SessionRecord): string {
     if (pending.length > 0) {
       instructions += `\nStill needed: ${pending.join(', ')}`;
     }
-    instructions += `\n\nExtract structured data from the user's messages. When you identify a value for a required field, include it in your response as JSON in a <data> tag like: <data>{"field": "value"}</data>`;
+    instructions += `\n\nExtract structured data from the user's messages. When you identify a value for a required field, include it in your response as JSON in a <data> tag like: <data>{"field": "value"}</data>. IMPORTANT: Always include a conversational response to the user BEFORE the <data> tag — never respond with only a <data> tag`;
   }
 
   return instructions;
