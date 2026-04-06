@@ -242,20 +242,57 @@ async function executeToolCall(
     const method = (endpoint.method || 'POST').toUpperCase();
     const fetchOpts: RequestInit = { method, headers };
 
-    let url = endpoint.url;
-    if (method === 'GET') {
-      // Append args as query parameters for GET requests
-      const params = new URLSearchParams();
-      for (const [key, value] of Object.entries(args)) {
-        if (value !== undefined && value !== null) {
-          params.append(key, String(value));
+    // Sort params by location: path, query, body
+    // Each param can have "in" field: "path" | "query" | "body"
+    // If no "in" specified: GET defaults to query, everything else defaults to body
+    const paramSchema = (endpoint.parameters as any)?.properties || {};
+
+    const pathParams: Record<string, string> = {};
+    const queryParams: Record<string, string> = {};
+    const bodyParams: Record<string, unknown> = {};
+
+    for (const [key, value] of Object.entries(args)) {
+      if (value === undefined || value === null) continue;
+
+      const paramDef = paramSchema[key];
+      const location = paramDef?.in;
+
+      if (location === 'path') {
+        pathParams[key] = String(value);
+      } else if (location === 'query') {
+        queryParams[key] = String(value);
+      } else if (location === 'body') {
+        bodyParams[key] = value;
+      } else {
+        // No "in" specified — use default based on HTTP method
+        if (method === 'GET') {
+          queryParams[key] = String(value);
+        } else {
+          bodyParams[key] = value;
         }
       }
-      const queryString = params.toString();
-      if (queryString) {
-        url += (url.includes('?') ? '&' : '?') + queryString;
+    }
+
+    // Substitute path params into URL template: /products/{product_id} → /products/123
+    let url = endpoint.url;
+    for (const [key, value] of Object.entries(pathParams)) {
+      url = url.replace(`{${key}}`, encodeURIComponent(value));
+    }
+
+    // Append query params
+    if (Object.keys(queryParams).length > 0) {
+      const searchParams = new URLSearchParams();
+      for (const [key, value] of Object.entries(queryParams)) {
+        searchParams.append(key, value);
       }
-    } else {
+      url += (url.includes('?') ? '&' : '?') + searchParams.toString();
+    }
+
+    // Set body for non-GET or when explicit body params exist
+    if (Object.keys(bodyParams).length > 0) {
+      fetchOpts.body = JSON.stringify(bodyParams);
+    } else if (method !== 'GET' && Object.keys(args).length > 0 && Object.keys(pathParams).length === 0 && Object.keys(queryParams).length === 0) {
+      // Fallback: if nothing was sorted (old-style config without "in"), send all as body
       fetchOpts.body = JSON.stringify(args);
     }
 
