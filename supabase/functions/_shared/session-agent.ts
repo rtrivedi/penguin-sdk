@@ -242,11 +242,25 @@ async function executeToolCall(
     const method = (endpoint.method || 'POST').toUpperCase();
     const fetchOpts: RequestInit = { method, headers };
 
-    if (method !== 'GET') {
+    let url = endpoint.url;
+    if (method === 'GET') {
+      // Append args as query parameters for GET requests
+      const params = new URLSearchParams();
+      for (const [key, value] of Object.entries(args)) {
+        if (value !== undefined && value !== null) {
+          params.append(key, String(value));
+        }
+      }
+      const queryString = params.toString();
+      if (queryString) {
+        url += (url.includes('?') ? '&' : '?') + queryString;
+      }
+    } else {
       fetchOpts.body = JSON.stringify(args);
     }
 
-    const response = await fetch(endpoint.url, fetchOpts);
+    console.log('[session-agent] Tool call URL:', method, url);
+    const response = await fetch(url, fetchOpts);
 
     if (!response.ok) {
       const errorText = await response.text();
