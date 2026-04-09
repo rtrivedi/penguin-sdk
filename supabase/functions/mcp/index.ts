@@ -19,6 +19,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3';
 import { encode as base64UrlEncode } from 'https://deno.land/std@0.168.0/encoding/base64url.ts';
+import { comparePassword } from '../_shared/crypto-password.ts';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const BASE = `${SUPABASE_URL}/functions/v1/mcp`;
@@ -165,6 +166,8 @@ async function handleAuthorizeGet(req: Request): Promise<Response> {
 async function handleAuthorizePost(req: Request): Promise<Response> {
   const body = await req.json();
   const accessToken = (body.access_token || '').trim();
+  const email = (body.email || '').trim().toLowerCase();
+  const password = body.password || '';
   const state = body.state || '';
   const redirectUri = body.redirect_uri || '';
   const clientId = body.client_id || '';
@@ -175,8 +178,8 @@ async function handleAuthorizePost(req: Request): Promise<Response> {
     return jsonResponse({ error: 'invalid_request', error_description: 'Missing redirect_uri.' }, 400);
   }
 
-  if (!accessToken) {
-    return jsonResponse({ error: 'invalid_request', error_description: 'Missing access_token (Supabase session).' }, 400);
+  if (!accessToken && !(email && password)) {
+    return jsonResponse({ error: 'invalid_request', error_description: 'Missing credentials. Provide email+password or access_token.' }, 400);
   }
 
   // Validate client_id exists (if DCR was used)
@@ -197,22 +200,63 @@ async function handleAuthorizePost(req: Request): Promise<Response> {
     }
   }
 
-  // Verify Supabase Auth session
-  const { data: { user }, error: authError } = await supabase.auth.getUser(accessToken);
+  // Resolve the developer either via Supabase Auth session OR via direct email+password
+  let developer: { id: string; agent_id: string; status: string } | null = null;
 
-  if (authError || !user) {
-    console.error('Supabase auth verification failed:', authError);
-    return jsonResponse({ error: 'invalid_request', error_description: 'Invalid or expired session. Please log in again.' }, 401);
+  if (accessToken) {
+    // Path 1: Supabase Auth session token (legacy / dashboard accounts linked to auth.users)
+    const { data: { user }, error: authError } = await supabase.auth.getUser(accessToken);
+
+    if (authError || !user) {
+      console.error('Supabase auth verification failed:', authError);
+      return jsonResponse({ error: 'invalid_request', error_description: 'Invalid or expired session. Please log in again.' }, 401);
+    }
+
+    const { data: devByUserId } = await supabase
+      .from('developers')
+      .select('id, agent_id, status')
+      .eq('user_id', user.id)
+      .single();
+
+    if (devByUserId) {
+      developer = devByUserId;
+    } else if (user.email) {
+      // Fall back to looking up by owner_email (for accounts created via dashboard signup that never linked user_id)
+      const { data: devByEmail } = await supabase
+        .from('developers')
+        .select('id, agent_id, status')
+        .eq('owner_email', user.email.toLowerCase())
+        .single();
+      if (devByEmail) developer = devByEmail;
+    }
+  } else {
+    // Path 2: Direct email + password against developers.password_hash (dashboard signup flow)
+    const { data: devRow } = await supabase
+      .from('developers')
+      .select('id, agent_id, status, password_hash, email_verified')
+      .eq('owner_email', email)
+      .single();
+
+    if (!devRow || !devRow.password_hash) {
+      return jsonResponse({ error: 'invalid_request', error_description: 'Invalid email or password.' }, 401);
+    }
+
+    if (!devRow.email_verified) {
+      return jsonResponse({
+        error: 'invalid_request',
+        error_description: 'Email not verified. Check your inbox for the verification link.',
+      }, 403);
+    }
+
+    const matches = await comparePassword(password, devRow.password_hash);
+    if (!matches) {
+      return jsonResponse({ error: 'invalid_request', error_description: 'Invalid email or password.' }, 401);
+    }
+
+    developer = { id: devRow.id, agent_id: devRow.agent_id, status: devRow.status };
   }
 
-  // Look up developer by user_id
-  const { data: developer, error: devError } = await supabase
-    .from('developers')
-    .select('id, agent_id, status')
-    .eq('user_id', user.id)
-    .single();
-
-  if (devError || !developer) {
+  if (!developer) {
     return jsonResponse({
       error: 'invalid_request',
       error_description: 'No developer account linked to this email. Sign up at dashboard.attentionmarket.ai',
