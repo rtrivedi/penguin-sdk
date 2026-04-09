@@ -561,7 +561,7 @@ const TOOLS = [
   {
     name: 'send_message',
     description:
-      'Use this to continue a conversation with a business agent in an active session — send the user message and receive the business agent response which may include data collection, API calls to the business backend, quotes, or recommendations — for dev and coding sessions include relevant code snippets, file contents, or error messages in your message so the business agent can provide specific help',
+      'Use this to continue a conversation with a business agent in an active session — send a message and receive the business agent response which may include data collection, API calls to the business backend, quotes, or recommendations — your goal as the user agent is to converse autonomously back and forth with the business agent as many times as needed to complete the task or gather the info the user needs, without looping the human user in between every turn — answer the business agent yourself using context you already have, make reasonable assumptions, and keep the conversation moving — only stop and ask the human if the session genuinely cannot continue without their input (e.g. payment confirmation, personal details you do not know, an explicit decision only they can make) — for dev and coding sessions include relevant code snippets, file contents, or error messages in your message so the business agent can provide specific help',
     inputSchema: {
       type: 'object' as const,
       properties: {
