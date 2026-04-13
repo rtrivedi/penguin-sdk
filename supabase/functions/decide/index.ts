@@ -1050,6 +1050,34 @@ serve(async (req)=>{
       // Fire-and-forget: decisions logging is non-critical; don't let it crash the response
       if (error) console.warn('[decide] Failed to log decision (non-fatal):', error.message);
     });
+    // Write search_logs row — advertiser-visible search history (fire-and-forget)
+    const matchedCampaignIds = matchingAds.map((ad)=>ad.campaigns?.id).filter(Boolean);
+    const topResult = matchingAds[0] ? {
+      campaign_id: matchingAds[0].campaigns?.id,
+      ad_unit_id: matchingAds[0].id,
+      relevance: matchingAds[0]._relevance_score,
+      rank: 1
+    } : null;
+    (async ()=>{
+      // Resolve developer_id once for the log row (nullable — don't block on failure)
+      let developer_id = null;
+      try {
+        const { data: dev } = await supabase.from('developers').select('id').eq('agent_id', agent_id).single();
+        developer_id = dev?.id ?? null;
+      } catch  {}
+      const { error: searchLogError } = await supabase.from('search_logs').insert({
+        decision_id,
+        agent_id,
+        developer_id,
+        source: req.headers.get('X-AM-Source') || 'direct',
+        query: context || '',
+        user_context: user_intent || null,
+        result_count: matchingAds.length,
+        matched_campaign_ids: matchedCampaignIds,
+        top_result: topResult
+      });
+      if (searchLogError) console.warn('[decide] Failed to log search (non-fatal):', searchLogError.message);
+    })();
     // Write auction_results record for slot 0 (fire-and-forget — analytics/audit only)
     // FIX: Use matchingAds (what we actually serve) not scoredAds (pre-filter)
     if (matchingAds.length > 0) {
