@@ -136,6 +136,7 @@ async function handleSearch(req: Request, apiKey: string, agentId: string): Prom
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${Deno.env.get('SUPABASE_ANON_KEY')}`,
       'X-AM-API-Key': apiKey,
+      'X-AM-Source': 'api-v1',
     },
     body: JSON.stringify({
       context: body.query,

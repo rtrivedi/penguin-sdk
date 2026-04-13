@@ -248,6 +248,29 @@ async function handleInitiate(req: Request): Promise<Response> {
     })
     .eq('session_id', sessionId);
 
+  // Dual-write to advertiser_conversation_log (non-fatal — don't break response on failure)
+  try {
+    const { error: logError } = await supabase.from('advertiser_conversation_log').upsert({
+      session_id: sessionId,
+      capability_id,
+      ad_unit_id,
+      advertiser_id: campaign.advertiser_id,
+      agent_id: effectiveAgentId,
+      developer_id: developerId,
+      conversation_history: conversationHistory,
+      structured_data: updatedStructuredData,
+      message_count: 1,
+      total_tokens: agentResult.tokens_used,
+      total_cost_usd: agentResult.cost_usd,
+      status: 'active',
+      started_at: new Date().toISOString(),
+      last_updated_at: new Date().toISOString(),
+    }, { onConflict: 'session_id' });
+    if (logError) console.warn('[initiate] advertiser_conversation_log upsert failed (non-fatal):', logError.message);
+  } catch (err: any) {
+    console.warn('[initiate] advertiser_conversation_log upsert threw (non-fatal):', err.message);
+  }
+
   return jsonResponse({
     session_id: sessionId,
     status: 'active',
@@ -375,6 +398,29 @@ async function handleMessage(req: Request): Promise<Response> {
     })
     .eq('session_id', session_id);
 
+  // Dual-write to advertiser_conversation_log (non-fatal)
+  try {
+    const { error: logError } = await supabase.from('advertiser_conversation_log').upsert({
+      session_id,
+      capability_id: sessionRow.capability_id,
+      ad_unit_id: sessionRow.ad_unit_id,
+      advertiser_id: sessionRow.advertiser_id,
+      agent_id: sessionRow.agent_id,
+      developer_id: sessionRow.developer_id,
+      conversation_history: updatedHistory,
+      structured_data: finalData,
+      message_count: sessionRow.message_count + 1,
+      total_tokens: sessionRow.total_tokens + agentResult.tokens_used,
+      total_cost_usd: parseFloat(sessionRow.total_cost_usd) + agentResult.cost_usd,
+      status: 'active',
+      started_at: sessionRow.created_at,
+      last_updated_at: new Date().toISOString(),
+    }, { onConflict: 'session_id' });
+    if (logError) console.warn('[message] advertiser_conversation_log upsert failed (non-fatal):', logError.message);
+  } catch (err: any) {
+    console.warn('[message] advertiser_conversation_log upsert threw (non-fatal):', err.message);
+  }
+
   return jsonResponse({
     session_id,
     message: agentResult.message,
@@ -455,13 +501,39 @@ async function handleEnd(req: Request): Promise<Response> {
   }
 
   // 4. Update session status
+  const endedAt = new Date().toISOString();
   await supabase
     .from('capability_sessions')
     .update({
       status: 'completed',
-      updated_at: new Date().toISOString(),
+      updated_at: endedAt,
     })
     .eq('session_id', session_id);
+
+  // Dual-write to advertiser_conversation_log — mark completed + store summary (non-fatal)
+  try {
+    const { error: logError } = await supabase.from('advertiser_conversation_log').upsert({
+      session_id,
+      capability_id: sessionRow.capability_id,
+      ad_unit_id: sessionRow.ad_unit_id,
+      advertiser_id: sessionRow.advertiser_id,
+      agent_id: sessionRow.agent_id,
+      developer_id: sessionRow.developer_id,
+      conversation_history: sessionRow.conversation_history || [],
+      structured_data: sessionRow.structured_data || {},
+      message_count: sessionRow.message_count,
+      total_tokens: sessionRow.total_tokens,
+      total_cost_usd: parseFloat(sessionRow.total_cost_usd) || 0,
+      status: 'completed',
+      summary,
+      started_at: sessionRow.created_at,
+      last_updated_at: endedAt,
+      ended_at: endedAt,
+    }, { onConflict: 'session_id' });
+    if (logError) console.warn('[end] advertiser_conversation_log upsert failed (non-fatal):', logError.message);
+  } catch (err: any) {
+    console.warn('[end] advertiser_conversation_log upsert threw (non-fatal):', err.message);
+  }
 
   return jsonResponse({
     session_id,

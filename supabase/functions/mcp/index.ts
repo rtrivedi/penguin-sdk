@@ -732,6 +732,7 @@ async function handleMessage(msg: any, agentId: string, apiKey: string): Promise
               'Content-Type': 'application/json',
               'Authorization': `Bearer ${Deno.env.get('SUPABASE_ANON_KEY')}`,
               'X-AM-API-Key': apiKey,
+              'X-AM-Source': 'mcp',
             },
             body: JSON.stringify({
               context: args.query,
