@@ -705,7 +705,10 @@ async function handleMessage(msg: any, agentId: string, apiKey: string): Promise
       });
 
     case 'notifications/initialized':
-      return respond({});
+    case 'notifications/cancelled':
+      // Notifications (no `id`) must NOT receive a JSON-RPC response per spec.
+      // Signal "no response" to the caller so the HTTP layer can send 202.
+      return null;
 
     case 'tools/list':
       return respond({ tools: TOOLS });
@@ -1008,7 +1011,16 @@ async function handleMcpPost(req: Request): Promise<Response> {
 
     const responses = [];
     for (const msg of messages) {
-      responses.push(await handleMessage(msg, tokenRecord.agent_id, tokenRecord.api_key));
+      const res = await handleMessage(msg, tokenRecord.agent_id, tokenRecord.api_key);
+      // Notifications (no `id`) return null from handleMessage — do not include them
+      // in the JSON-RPC response payload. Per spec, the server must not reply to
+      // a notification.
+      if (res !== null && res !== undefined) responses.push(res);
+    }
+
+    // If every message was a notification, reply with 202 Accepted + empty body.
+    if (responses.length === 0) {
+      return new Response(null, { status: 202, headers: corsHeaders });
     }
 
     const result = responses.length === 1 ? responses[0] : responses;
