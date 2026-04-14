@@ -1,0 +1,62 @@
+{
+  "name": "penguin-sdk",
+  "version": "1.0.0",
+  "description": "TypeScript SDK for the Penguin ad-serving platform — monetize AI agents with contextual, intent-matched advertising",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "tsc --noEmit",
+    "prepublishOnly": "npm run build"
+  },
+  "sideEffects": false,
+  "keywords": [
+    "penguin",
+    "ai-ads",
+    "agent-monetization",
+    "sdk",
+    "contextual-advertising",
+    "mcp"
+  ],
+  "author": "Ronak Trivedi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rtrivedi/penguin-sdk.git"
+  },
+  "homepage": "https://rtrivedi.github.io/penguin-sdk",
+  "bugs": {
+    "url": "https://github.com/rtrivedi/penguin-sdk/issues"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "tsup": "^8.0.0",
+    "typescript": "^5.3.0",
+    "vitest": "^1.2.0"
+  }
+}

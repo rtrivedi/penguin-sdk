@@ -1,6 +1,30 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Environment
 .env
 .env.local
 .env.production
+
+# Supabase
 supabase/.temp/
 supabase/.branches/
+
+# OS
 .DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Docs build
+docs-site/node_modules/
+docs-site/build/
+docs-site/.docusaurus/
+
+# Coverage
+coverage/
