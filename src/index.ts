@@ -6,6 +6,10 @@ export { SessionClient } from './session-client.js';
 export { DeveloperClient } from './developer-client.js';
 export { AdvertiserClient } from './advertiser-client.js';
 
+// Conversation monitoring
+export { ConversationMonitor } from './conversation-monitor.js';
+export type { ConversationMonitorConfig } from './conversation-monitor.js';
+
 // HTTP (for advanced/custom usage)
 export { HTTPClient } from './http.js';
 export type { HTTPClientConfig, RequestOptions } from './http.js';
@@ -32,6 +36,7 @@ export {
 // Types
 export type {
   PenguinConfig,
+  ConversationMessage,
   DecideRequest,
   DecideResponse,
   AdCreative,

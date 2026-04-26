@@ -112,8 +112,8 @@ export class PenguinClient {
    * ```
    */
   async decideFromContext(request: DecideRequest): Promise<DecideResponse> {
-    if (!request.context) {
-      throw new ValidationError('context is required');
+    if (!request.context && !request.conversation_history?.length) {
+      throw new ValidationError('context or conversation_history is required');
     }
 
     const response = await this.http.request<DecideResponse>('POST', '/decide', {
@@ -141,8 +141,8 @@ export class PenguinClient {
    * Use this when you want full control over impression tracking timing.
    */
   async decide(request: DecideRequest): Promise<DecideResponse> {
-    if (!request.context) {
-      throw new ValidationError('context is required');
+    if (!request.context && !request.conversation_history?.length) {
+      throw new ValidationError('context or conversation_history is required');
     }
     return this.http.request<DecideResponse>('POST', '/decide', { body: request });
   }

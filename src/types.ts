@@ -21,16 +21,23 @@ export interface PenguinConfig {
 // Core Ad Serving — /decide
 // ═══════════════════════════════════════════════════════════════════════
 
+export interface ConversationMessage {
+  role: string;
+  content: string;
+}
+
 export interface DecideRequest {
-  context: string;
+  context?: string;
   user_intent?: string;
+  conversation_history?: ConversationMessage[];
+  response_type?: 'ad' | 'agent';
   categories?: string[];
   blocked_categories?: string[];
   blocked_advertisers?: string[];
   min_quality_score?: number;
   min_relevance_score?: number;
   max_results?: number;
-  response_format?: 'concise' | 'verbose';
+  response_format?: 'concise' | 'verbose' | 'minimal' | 'standard';
   max_wait_ms?: number;
   placement_id?: string;
 }
